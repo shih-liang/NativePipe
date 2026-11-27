@@ -237,15 +237,17 @@ static void dispatch(struct np_apps *a, struct request *r)
     struct np_window_message m;
     if (r->action == NP_APP_ICON) {
         GBytes *icon = NULL;
+        enum np_application_icon_format format = NP_APPLICATION_ICON_PNG;
         if (entry) {
             GIcon *source = g_app_info_get_icon(G_APP_INFO(entry));
             char *path = np_application_icon_path(source);
             watch_icon(a, path); g_free(path);
-            icon = np_application_icon(source);
+            icon = np_application_icon(source, &format);
         }
         gsize size = 0;
         const unsigned char *bytes = icon ? g_bytes_get_data(icon, &size) : NULL;
         init_reply(&m, 5, r->token);
+        np_window_put_u32(&m, format);
         np_window_put_bytes(&m, bytes, size);
         if (icon) g_bytes_unref(icon);
     } else {

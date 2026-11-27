@@ -67,7 +67,7 @@ final class ApplicationClientTests: XCTestCase {
                     }))
                 }
                 client.receive(.end(token, ""))
-            case .icon: icons += 1; client.receive(.icon(token, Data(id.utf8)))
+            case .icon: icons += 1; client.receive(.icon(token, .png, Data(id.utf8)))
             case .launch, .appearance, .open: client.receive(.launched(token, 0, ""))
             }
         }
@@ -146,6 +146,59 @@ final class ApplicationClientTests: XCTestCase {
         XCTAssertTrue(app.matches(applicationID: "org.gtk.Demo4.App"))
         XCTAssertTrue(app.matches(applicationID: "GTK4-DEMO"))
         XCTAssertFalse(app.matches(applicationID: "org.gtk.Demo40.App"))
+    }
+
+    func testTypedIconWirePreservesSVGAndRejectsInvalidPayloads() throws {
+        func frame(format: UInt32, bytes: Data, count: UInt32? = nil) -> Data {
+            var result = ApplicationReply.magic + Data([1, 5, 0, 0])
+            for number in [UInt32(91), format, count ?? UInt32(bytes.count)] {
+                var value = number.littleEndian
+                withUnsafeBytes(of: &value) { result.append(contentsOf: $0) }
+            }
+            result.append(bytes)
+            return result
+        }
+        let svg = Data(("<svg xmlns=\"http://www.w3.org/2000/svg\"><!--" +
+                        String(repeating: " ", count: 70_000) + "--></svg>").utf8)
+        for (format, bytes) in [(ApplicationIconFormat.svg, svg), (.png, Data([137, 80, 78, 71]))] {
+            guard case .icon(let token, let decodedFormat, let decodedBytes) =
+                try ApplicationReply.decode(frame(format: format.rawValue, bytes: bytes)) else { return XCTFail() }
+            XCTAssertEqual(token, 91)
+            XCTAssertEqual(decodedFormat, format)
+            XCTAssertEqual(decodedBytes, bytes)
+        }
+        XCTAssertThrowsError(try ApplicationReply.decode(frame(format: 3, bytes: svg)))
+        XCTAssertThrowsError(try ApplicationReply.decode(frame(format: 2, bytes: svg, count: UInt32(svg.count + 1))))
+        let oversized = Data(repeating: 32, count: ApplicationClient.maximumSingleIconBytes + 1)
+        XCTAssertThrowsError(try ApplicationReply.decode(frame(format: 2, bytes: oversized)))
+        var trailing = frame(format: 2, bytes: svg)
+        trailing.append(0)
+        XCTAssertThrowsError(try ApplicationReply.decode(trailing))
+    }
+
+    func testOriginalSVGIsCachedWithoutGuestRasterization() async throws {
+        let svg = Data("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\"><rect width=\"64\" height=\"64\" fill=\"red\"/></svg>".utf8)
+        let loaded = expectation(description: "SVG cached")
+        var client: ApplicationClient!
+        client = ApplicationClient { command in
+            guard case .applicationRequest(let token, let action, _) = command else { return }
+            if action == .list {
+                client.receive(.batch(token, [.init(id: "vector.desktop", name: "Vector")]))
+                client.receive(.end(token, ""))
+            } else if action == .icon {
+                client.receive(.icon(token, .svg, svg))
+            }
+        }
+        client.onChanged = { if client.cached?.first?.iconData != nil { loaded.fulfill() } }
+        client.setConnected(true)
+        _ = try await client.applications()
+        await fulfillment(of: [loaded], timeout: 3)
+        let application = try XCTUnwrap(client.cached?.first)
+        XCTAssertEqual(application.iconData, svg)
+        let encoded = try PropertyListEncoder().encode(application)
+        XCTAssertEqual(try PropertyListDecoder().decode(GuestApplication.self, from: encoded).iconData, svg)
+        client.onChanged = nil
+        client.setConnected(false)
     }
 
     func testBusyResponseFailsOnlyThatRequest() async throws {

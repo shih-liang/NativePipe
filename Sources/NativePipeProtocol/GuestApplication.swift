@@ -5,6 +5,7 @@ import Foundation
 public struct GuestApplication: Identifiable, Codable, Sendable, Equatable {
     public let id, name, executable: String
     public let comment, startupWMClass, iconName: String?
+    /// PNG thumbnail or original SVG bytes, rendered by AppKit on the Mac.
     public var iconData: Data?
     /// The MIME types it opens (its desktop entry's MimeType). Optional so
     /// catalogs saved before this field still decode.
@@ -30,15 +31,18 @@ public struct GuestApplication: Identifiable, Codable, Sendable, Equatable {
 /// `open` launches an application with files: "app-id\nfile:///…" (one URI per line).
 public enum ApplicationAction: UInt32, Sendable { case list, launch, icon, appearance, open }
 
+/// Wire formats understood by the Mac's native image decoder.
+public enum ApplicationIconFormat: UInt32, Sendable { case png = 1, svg = 2 }
+
 /// NPAP replies inside the existing NPIP event stream. Catalogs are streamed
 /// in batches of up to 32 metadata records, followed by an explicit completion.
-/// Icons are separately requested 64-pixel PNG thumbnails, not original files.
+/// Icons are separately requested PNG thumbnails or original SVG files.
 public enum ApplicationReply: Sendable {
     case batch(UInt32, [GuestApplication])
     case launched(UInt32, Int32, String)
     case changed
     case end(UInt32, String)
-    case icon(UInt32, Data)
+    case icon(UInt32, ApplicationIconFormat, Data)
     case exited(Int32, Int32)
     /// Token, error message (empty on success) and the worker's JSON document.
     case accessibility(UInt32, String, Data)
@@ -74,7 +78,11 @@ public enum ApplicationReply: Sendable {
             guard token == 0 else { throw WindowWire.DecodeError.malformed }
             reply = .changed
         case 4: reply = try .end(token, r.string())
-        case 5: reply = try .icon(token, r.bytes(limit: 65_536))
+        case 5:
+            guard let format = ApplicationIconFormat(rawValue: try r.number()) else {
+                throw WindowWire.DecodeError.malformed
+            }
+            reply = try .icon(token, format, r.bytes(limit: ApplicationClient.maximumSingleIconBytes))
         case 6:
             guard token == 0 else { throw WindowWire.DecodeError.malformed }
             reply = try .exited(Int32(bitPattern: r.number()), Int32(bitPattern: r.number()))

@@ -50,7 +50,7 @@ public enum ApplicationCatalogStream {
             let application = try PropertyListDecoder().decode(GuestApplication.self, from: data)
             guard !application.id.isEmpty, !application.id.contains("/"),
                   ids.insert(application.id).inserted, ids.count <= 65_536,
-                  (application.iconData?.count ?? 0) <= 65_536 else {
+                  (application.iconData?.count ?? 0) <= ApplicationClient.maximumSingleIconBytes else {
                 throw FileRPC.Failure.protocolError
             }
             metadataBytes += application.metadataByteCount

@@ -5,6 +5,7 @@ import Foundation
 @MainActor
 public final class ApplicationClient {
     public nonisolated static let maximumMetadataBytes = 16 * 1024 * 1024
+    public nonisolated static let maximumSingleIconBytes = 1024 * 1024
     public nonisolated static let maximumIconBytes = 16 * 1024 * 1024
     public var onChanged: (() -> Void)?
     public var onProcessExited: ((Int32, Int32) -> Void)?
@@ -70,7 +71,7 @@ public final class ApplicationClient {
         case .launched(let token, _, let message):
             guard [.launch, .open, .appearance].contains(pending[token]?.action) else { return }
             finish(token, message.isEmpty ? .success(reply) : .failure(Failure(message)))
-        case .icon(let token, _):
+        case .icon(let token, _, _):
             guard pending[token]?.action == .icon else { return }
             finish(token, .success(reply))
         case .accessibility(let token, let message, _):
@@ -140,7 +141,7 @@ public final class ApplicationClient {
                     func add(_ i: Int) {
                         let id = apps[i].id
                         group.addTask { [self] in
-                            guard case .icon(_, let data) = try await request(.icon, id) else {
+                            guard case .icon(_, _, let data) = try await request(.icon, id) else {
                                 throw Failure(NPText("Invalid icon reply."))
                             }
                             return (i, data)

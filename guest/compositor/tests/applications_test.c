@@ -113,7 +113,8 @@ static void test_icons(void)
     const char *names[] = {"test-vector", "test-xpm", "test"};
     for (unsigned i = 0; i < G_N_ELEMENTS(names); ++i) {
         GIcon *icon = g_themed_icon_new(names[i]);
-        GBytes *png = np_application_icon(icon);
+        enum np_application_icon_format format;
+        GBytes *png = np_application_icon(icon, &format);
         if (g_bytes_get_size(png) <= 50) {
             char *path = np_application_icon_path(icon);
             fprintf(stderr, "Could not decode icon %s (%s)\n", names[i], path ? path : "not found");
@@ -126,11 +127,40 @@ static void test_icons(void)
             g_free(path);
         }
         assert(g_bytes_get_size(png) > 50 && g_bytes_get_size(png) < 65536);
+        if (i == 1) {
+            assert(format == NP_APPLICATION_ICON_PNG);
+            assert(!memcmp(g_bytes_get_data(png, NULL), "\211PNG\r\n\032\n", 8));
+        } else {
+            assert(format == NP_APPLICATION_ICON_SVG);
+            char *path = np_application_icon_path(icon), *original = NULL;
+            gsize size;
+            assert(g_file_get_contents(path, &original, &size, NULL));
+            assert(size == g_bytes_get_size(png) && !memcmp(original, g_bytes_get_data(png, NULL), size));
+            g_free(original); g_free(path);
+        }
         g_bytes_unref(png); g_object_unref(icon);
     }
+    /* SVG is no longer rasterized to fit the old PNG-only 64 KiB ceiling. */
+    char *svg_path = g_build_filename(root, "large.svg", NULL);
+    GString *svg = g_string_new("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\"><!--");
+    for (int i = 0; i < 70000; ++i) g_string_append_c(svg, ' ');
+    g_string_append(svg, "--><rect width=\"64\" height=\"64\" fill=\"red\"/></svg>");
+    assert(g_file_set_contents(svg_path, svg->str, svg->len, NULL));
+    GFile *svg_file = g_file_new_for_path(svg_path);
+    GIcon *svg_icon = g_file_icon_new(svg_file);
+    enum np_application_icon_format format;
+    GBytes *raw = np_application_icon(svg_icon, &format);
+    assert(format == NP_APPLICATION_ICON_SVG && g_bytes_get_size(raw) == svg->len);
+    assert(!memcmp(g_bytes_get_data(raw, NULL), svg->str, svg->len));
+    g_bytes_unref(raw);
+    assert(truncate(svg_path, NP_APPLICATION_ICON_MAX_BYTES + 1) == 0);
+    raw = np_application_icon(svg_icon, &format);
+    assert(g_bytes_get_size(raw) == 0);
+    g_bytes_unref(raw); g_object_unref(svg_icon); g_object_unref(svg_file);
+    g_string_free(svg, TRUE); g_free(svg_path);
     char *fifo = g_build_filename(root, "fifo", NULL);
     GIcon *missing = g_themed_icon_new("no-such-icon-symbolic");
-    GBytes *empty = np_application_icon(missing);
+    GBytes *empty = np_application_icon(missing, NULL);
     assert(g_bytes_get_size(empty) == 0);
     g_bytes_unref(empty); g_object_unref(missing);
     char *large = g_build_filename(root, "large.png", NULL);
@@ -142,11 +172,11 @@ static void test_icons(void)
     struct stat st; assert(stat(large, &st) == 0 && st.st_size > 65536);
     GFile *large_file = g_file_new_for_path(large);
     GIcon *large_icon = g_file_icon_new(large_file);
-    GBytes *thumbnail = np_application_icon(large_icon);
+    GBytes *thumbnail = np_application_icon(large_icon, NULL);
     assert(g_bytes_get_size(thumbnail) > 50 && g_bytes_get_size(thumbnail) < 65536);
     g_bytes_unref(thumbnail);
     assert(chmod(large, 0000) == 0);
-    thumbnail = np_application_icon(large_icon);
+    thumbnail = np_application_icon(large_icon, NULL);
     assert(g_bytes_get_size(thumbnail) == 0);
     assert(chmod(large, 0600) == 0);
     g_bytes_unref(thumbnail); g_object_unref(large_icon); g_object_unref(large_file);
@@ -154,7 +184,7 @@ static void test_icons(void)
     assert(mkfifo(fifo, 0600) == 0);
     GFile *file = g_file_new_for_path(fifo);
     GIcon *icon = g_file_icon_new(file);
-    GBytes *png = np_application_icon(icon);
+    GBytes *png = np_application_icon(icon, NULL);
     assert(g_bytes_get_size(png) == 0);
     g_bytes_unref(png); g_object_unref(icon); g_object_unref(file); g_free(fifo);
 }
@@ -227,13 +257,13 @@ int main(int argc, char **argv)
         put(path, "[Desktop Entry]\nType=Application\nName=Many\nExec=true\n"); g_free(path);
     }
     char *output = g_build_filename(root, "record.txt", NULL);
-    char *entry = g_strdup_printf("[Desktop Entry]\nType=Application\nName=Launch Test\nPath=%s\nIcon=test-icon\nExec=%s --record %s \"\" \"two words\" %%c %%k %%i", root, binary, output);
+    char *entry = g_strdup_printf("[Desktop Entry]\nType=Application\nName=Launch Test\nPath=%s\nIcon=test-vector\nExec=%s --record %s \"\" \"two words\" %%c %%k %%i", root, binary, output);
     GString *args = g_string_new(entry);
     for (int i = 0; i < 40; ++i) g_string_append(args, " extra");
     g_string_append(args, "\n"); put("data/applications/launch.desktop", args->str);
     test_icons();
 #ifdef NP_ICONS_ONLY
-    printf("PASS: inherited SVG, XPM, bounded PNG conversion and FIFO rejection (%s)\n", root);
+    printf("PASS: verbatim inherited SVG, typed icons, payload bounds, XPM/PNG thumbnails and FIFO rejection (%s)\n", root);
     return 0;
 #else
     mime_types = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
@@ -243,6 +273,21 @@ int main(int argc, char **argv)
     assert(g_hash_table_contains(ids, "nested-tool.desktop"));
     assert(!g_hash_table_contains(ids, "masked.desktop"));
     g_hash_table_unref(ids);
+    assert(np_apps_request(a, 1, 77, NP_APP_ICON, "launch.desktop"));
+    struct np_app_reply svg_reply;
+    do {
+        svg_reply = next(a);
+        if (svg_reply.data[5] != 3) break;
+        free(svg_reply.data);
+    } while (1);
+    assert(svg_reply.data[5] == 5 && number(svg_reply.data + 8) == 77);
+    assert(svg_reply.length >= 20 && number(svg_reply.data + 12) == NP_APPLICATION_ICON_SVG);
+    char *svg_path = g_build_filename(root, "system/icons/Parent/scalable/apps/test-vector.svg", NULL);
+    char *original = NULL; gsize original_size;
+    assert(g_file_get_contents(svg_path, &original, &original_size, NULL));
+    assert(number(svg_reply.data + 16) == original_size && svg_reply.length == 20 + original_size);
+    assert(!memcmp(svg_reply.data + 20, original, original_size));
+    g_free(original); g_free(svg_path); free(svg_reply.data);
     put("data/applications/new.desktop", "[Desktop Entry]\nType=Application\nName=New\nExec=true\n");
     await_change(a);
     ids = catalog(a, 2); assert(g_hash_table_size(ids) == 603); g_hash_table_unref(ids);
@@ -258,7 +303,7 @@ int main(int argc, char **argv)
     char *contents = NULL; assert(g_file_get_contents(output, &contents, NULL, NULL));
     assert(strstr(contents, "arg=[]\narg=[two words]\narg=[Launch Test]\n"));
     assert(strstr(contents, "data/applications/launch.desktop]"));
-    assert(strstr(contents, "arg=[--icon]\narg=[test-icon]"));
+    assert(strstr(contents, "arg=[--icon]\narg=[test-vector]"));
     char **lines = g_strsplit(contents, "arg=[extra]", -1); assert(g_strv_length(lines) == 41); g_strfreev(lines);
     assert(strstr(contents, "wayland=nativepipe-test")); g_free(contents);
     put("data/applications/org.nativepipe.Test.desktop", "[Desktop Entry]\nType=Application\nName=Activation\nDBusActivatable=true\n");

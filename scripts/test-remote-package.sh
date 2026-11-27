@@ -65,6 +65,8 @@ done
 for library in "$root"/lib/*.so*; do
     step="bundled library: ${library##*/}"
     case "${library##*/}" in
+        libicu*.so*|librsvg*.so*|libxml2.so*|libpango*.so*)
+            echo "Unexpected bundled SVG-rendering dependency: $library" >&2; exit 1 ;;
         libav*.so*|libswscale.so*|libswresample.so*|libpostproc.so*|libva*.so*|libvdpau.so*|libvpl.so*|libcuda.so*|libnvidia-*.so*|libx264.so*|libx265.so*|libvpx.so*|libSvtAv1Enc.so*|libmp3lame.so*|libopus.so*)
             echo "Unexpected bundled codec library: $library" >&2; exit 1 ;;
     esac

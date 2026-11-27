@@ -26,7 +26,7 @@ user's physical desktop bus.
 
 ## Wire protocol
 
-Window protocol version 12 requires a matching host and compositor. The
+Window protocol version 17 requires a matching host and compositor. The
 existing NPIP framing and host control/event lanes are retained; there is no
 new listener, JSON object or per-application process in the host.
 
@@ -46,7 +46,7 @@ NPAP uses an 8-byte header (`NPAP`, direction=1, opcode, two zero bytes), then:
 | 2 | token, pid:i32, error:string; empty error means launch succeeded |
 | 3 | token=0; application database changed |
 | 4 | token, error:string; completes a catalog, or fails any request if error is nonempty |
-| 5 | token, PNG:bytes; empty bytes means no usable icon |
+| 5 | token, format:u32 (1=PNG, 2=SVG), image:bytes; empty bytes means no usable icon |
 | 6 | token=0, pid:i32, exitStatus:i32 |
 
 Metadata fields: ID, display name, comment, executable (identity matching only),
@@ -58,11 +58,13 @@ produce explicit errors instead of partial catalogs.
 Metadata batches are also limited to 64 KiB. Oversized or invalid entries fail
 that catalog request, without disconnecting the display channel.
 
-Images are fetched separately with four outstanding host requests, decoded as
-the session user and converted to 64-pixel PNGs. Icon lookup uses the user's
+Images are fetched separately with four outstanding host requests. The session
+user reads SVG files verbatim for AppKit to render on the Mac; raster images
+are converted to 64-pixel PNGs. Individual payloads are bounded at 1 MiB and
+the host icon cache at 16 MiB. Icon lookup uses the user's
 GTK/GSettings theme, XDG icon roots, `index.theme` sizes and inheritance,
-hicolor and unthemed/pixmap fallbacks. SVG is decoded through linked librsvg
-(not a build-machine GdkPixbuf module-cache path); PNG/XPM use GdkPixbuf.
+hicolor and unthemed/pixmap fallbacks. SVG does not use a guest renderer or fetch external resources on the guest.
+PNG/XPM use GdkPixbuf. The Mac displays both formats with NSImage(data:).
 
 ## Invalidation and lifetime
 
@@ -106,7 +108,7 @@ the worker. These controls do not gate rendering or resize configures.
 
 ## Build and checks
 
-Runtime/build dependencies: GIO, GdkPixbuf and librsvg (plus existing compositor
+Runtime/build dependencies: GIO and GdkPixbuf (plus existing compositor
 dependencies). VM install adapters include these distro packages. Remote release
 packaging includes image dependencies and matching PNG/XPM loader modules,
 with static libaom/libyuv for AV1 encoding. FFmpeg is not required; VA-API and

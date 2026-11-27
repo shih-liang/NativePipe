@@ -16,7 +16,7 @@ WAYLAND_BUILD := ../../scripts/build-wayland.py
 WAYLAND_SERVER_ARCHIVE := $(WAYLAND_PREFIX)/lib/libwayland-server.a
 WAYLAND_CLIENT_ARCHIVE := $(WAYLAND_PREFIX)/lib/libwayland-client.a
 
-COMMON_PKGS   := wayland-server xkbcommon gio-unix-2.0 gdk-pixbuf-2.0 librsvg-2.0
+COMMON_PKGS   := wayland-server xkbcommon gio-unix-2.0 gdk-pixbuf-2.0
 REMOTE_PKGS   := egl glesv2 gbm libdrm libva
 CLIENT_PKGS   := wayland-client
 PRODUCT_VERSION_FILE := $(abspath ../../Sources/NativePipeStrings/Resources/VERSION)
@@ -225,9 +225,9 @@ test-notify-dbus: $(PRODUCT_VERSION_FILE) | $(BUILD_DIR)
 
 test-applications: | $(BUILD_DIR)
 	$(CC) -O0 -g -Wall -Wextra -Werror -std=gnu11 -I. \
-		$$(pkg-config --cflags gio-unix-2.0 gdk-pixbuf-2.0 librsvg-2.0) \
+		$$(pkg-config --cflags gio-unix-2.0 gdk-pixbuf-2.0) \
 		tests/applications_test.c applications_worker.c application_icons.c windowwire.c \
-		$$(pkg-config --libs gio-unix-2.0 gdk-pixbuf-2.0 librsvg-2.0) -pthread -o $(BUILD_DIR)/applications-test
+		$$(pkg-config --libs gio-unix-2.0 gdk-pixbuf-2.0) -pthread -o $(BUILD_DIR)/applications-test
 	$(BUILD_DIR)/applications-test
 
 print-binary:

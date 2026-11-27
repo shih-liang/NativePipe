@@ -1,7 +1,6 @@
 #include "application_icons.h"
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <gio/gunixinputstream.h>
-#include <librsvg/rsvg.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -210,14 +209,9 @@ char *np_application_icon_path(GIcon *icon)
     return path;
 }
 
-static cairo_status_t png_bytes(void *data, const unsigned char *bytes, unsigned length)
+GBytes *np_application_icon(GIcon *icon, enum np_application_icon_format *format)
 {
-    g_byte_array_append(data, bytes, length);
-    return CAIRO_STATUS_SUCCESS;
-}
-
-GBytes *np_application_icon(GIcon *icon)
-{
+    if (format) *format = NP_APPLICATION_ICON_PNG;
     char *path = np_application_icon_path(icon);
     if (!path) return g_bytes_new(NULL, 0);
     gboolean svg = g_str_has_suffix(path, ".svg");
@@ -230,21 +224,19 @@ GBytes *np_application_icon(GIcon *icon)
         close(fd); return g_bytes_new(NULL, 0);
     }
     GInputStream *input = g_unix_input_stream_new(fd, TRUE);
-    /* Link the SVG decoder explicitly: a relocated remote bundle must not
-     * depend on the builder's absolute GdkPixbuf loaders.cache paths. */
     if (svg) {
-        RsvgHandle *handle = rsvg_handle_new_from_stream_sync(input, NULL, RSVG_HANDLE_FLAGS_NONE, NULL, NULL);
-        GByteArray *bytes = g_byte_array_new();
-        if (handle) {
-            cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 64, 64);
-            cairo_t *cr = cairo_create(surface);
-            RsvgRectangle viewport = {0, 0, 64, 64};
-            if (rsvg_handle_render_document(handle, cr, &viewport, NULL))
-                cairo_surface_write_to_png_stream(surface, png_bytes, bytes);
-            cairo_destroy(cr); cairo_surface_destroy(surface); g_object_unref(handle);
-        }
+        if (format) *format = NP_APPLICATION_ICON_SVG;
+        /* Read the opened inode through EOF, with a ceiling even if it grows
+         * after fstat. No SVG parser, renderer or external resource I/O here. */
+        unsigned char *bytes = g_malloc(NP_APPLICATION_ICON_MAX_BYTES + 1);
+        gsize size = 0;
+        gboolean ok = st.st_size <= NP_APPLICATION_ICON_MAX_BYTES &&
+            g_input_stream_read_all(input, bytes, NP_APPLICATION_ICON_MAX_BYTES + 1, &size, NULL, NULL) &&
+            size <= NP_APPLICATION_ICON_MAX_BYTES;
         g_object_unref(input);
-        return g_byte_array_free_to_bytes(bytes);
+        if (ok) return g_bytes_new_take(bytes, size);
+        g_free(bytes);
+        return g_bytes_new(NULL, 0);
     }
     GdkPixbuf *pixbuf = input ? gdk_pixbuf_new_from_stream_at_scale(
         G_INPUT_STREAM(input), 64, 64, TRUE, NULL, NULL) : NULL;
