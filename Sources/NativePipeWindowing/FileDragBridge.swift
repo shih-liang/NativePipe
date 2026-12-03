@@ -288,11 +288,20 @@ final class FileDragBridge: NSObject, NSDraggingSource {
         pendingExportView = nil; pendingExportEvent = nil
         dropped = false; localDrop = false
         let point = view.convert(event.locationInWindow, from: nil)
+        var iconSide: CGFloat = 48
+        if !outgoingURLs.isEmpty {
+            iconSide = 32
+            if let size = bridge?.dragIconPointSize, size.width > 0, size.height > 0 {
+                // The host uses a square file icon even when the Linux preview
+                // is rectangular. Fit it inside the preview's logical bounds.
+                iconSide = min(size.width, size.height, 48)
+            }
+        }
         let items = writers.enumerated().map { i, writer in
             let item = NSDraggingItem(pasteboardWriter: writer)
             let image = icons[i]
             item.setDraggingFrame(NSRect(x: point.x + CGFloat(i * 4), y: point.y,
-                width: 48, height: 48), contents: image)
+                width: iconSide, height: iconSide), contents: image)
             return item
         }
         // Tells the Linux source which type the Mac is taking.

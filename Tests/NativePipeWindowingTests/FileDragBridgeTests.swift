@@ -67,9 +67,18 @@ final class FileDragBridgeTests: XCTestCase {
         XCTAssertTrue(view.draggedItems.isEmpty)
         bridge.sharing?.hostVolume = ClosureHostVolume { _, _, _ in [mountedFolder] }
         try offer(drag, token: 2)
+        // A HiDPI preview can arrive before its drag-icon role. Its viewport
+        // still sets the size of the Mac icon even before its texture is ready.
+        bridge.apply(.surfaceCreated(surface: 97))
+        bridge.apply(.committed(surface: 97, frame: .init(
+            resourceID: 1, width: 128, height: 128, bytesPerRow: 512,
+            format: .bgra8888, scale: 2, viewportDestination: .init(width: 24, height: 28))))
+        bridge.apply(.dragIconChanged(surface: 97))
         try await Task.sleep(for: .milliseconds(20))
         XCTAssertTrue(drag.beginExportIfNeeded(view: view, event: try event()))
-        let writer = try XCTUnwrap(view.draggedItems.first?.item as? NSURL)
+        let item = try XCTUnwrap(view.draggedItems.first)
+        XCTAssertEqual(item.draggingFrame.size, CGSize(width: 24, height: 24))
+        let writer = try XCTUnwrap(item.item as? NSURL)
         XCTAssertEqual(writer as URL, mountedFolder); XCTAssertTrue((writer as URL).hasDirectoryPath)
         XCTAssertFalse(view.draggedItems.first?.item is NSFilePromiseProvider)
         XCTAssertEqual(files.exports, 0)
@@ -125,7 +134,9 @@ final class FileDragBridgeTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
             let view = DragRecordingView()
             XCTAssertTrue(drag.beginExportIfNeeded(view: view, event: try event()))
-            let promise = try XCTUnwrap(view.draggedItems.first?.item as? NSFilePromiseProvider)
+            let item = try XCTUnwrap(view.draggedItems.first)
+            XCTAssertEqual(item.draggingFrame.size, CGSize(width: 32, height: 32))
+            let promise = try XCTUnwrap(item.item as? NSFilePromiseProvider)
             XCTAssertEqual(promise.delegate?.filePromiseProvider(promise, fileNameForType: promise.fileType), "folder.txt")
             // Nothing is copied until the destination asks for the promise.
             XCTAssertEqual(files.exports, 0); XCTAssertEqual(failures, 0)

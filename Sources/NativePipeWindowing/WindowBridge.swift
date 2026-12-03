@@ -318,7 +318,12 @@ public final class WindowBridge: NSObject {
     private var auxiliaryWasVisible = false
     private var auxiliaryRecords: [PresentationJournal.Key: PresentationRecord] = [:]
     private var deferredPresentationRefresh: Set<UInt32> = []
-    private var dragIconSurface: UInt32?
+    private var dragIconSurface: UInt32? {
+        didSet {
+            if dragIconSurface != oldValue { dragIconPointSize = nil }
+        }
+    }
+    private(set) var dragIconPointSize: CGSize?
     /// A client normally commits the icon immediately before start_drag gives
     /// the surface its role, so retain unroled commits until that event arrives.
     private var pendingSurfaceFrames: [UInt32: Windowing.Frame] = [:]
@@ -1507,7 +1512,10 @@ public final class WindowBridge: NSObject {
                 cursorPresenter?.resetContent()
                 refreshPointerCursor()
             }
-            if dragIconSurface == surface { dragIconPresenter?.resetContent() }
+            if dragIconSurface == surface {
+                dragIconPointSize = nil
+                dragIconPresenter?.resetContent()
+            }
             guard let windowID = surfaceToWindow[surface],
                   let native = windows[windowID] else { break }
             mappedApplicationWindows.remove(windowID)
@@ -1582,6 +1590,7 @@ public final class WindowBridge: NSObject {
                 return
             }
             if let frame = pendingSurfaceFrames.removeValue(forKey: surface) {
+                dragIconPointSize = frame.appKitPointSize
                 guard let texture = texture(for: frame) else {
                     retainDeferred(frame, for: surface)
                     return
@@ -1662,6 +1671,7 @@ public final class WindowBridge: NSObject {
             }
             if surface == dragIconSurface {
                 if dragExportSuppressed { completeAuxiliaryFrame(frame, surface: surface); return }
+                dragIconPointSize = frame.appKitPointSize
                 guard let texture = texture(for: frame) else {
                     retainDeferred(frame, for: surface)
                     Self.note("drag icon commit deferred: no Metal texture for \(frame.resourceID)")
@@ -2066,9 +2076,8 @@ public final class WindowBridge: NSObject {
         guard auxiliaryPointerVisible else { retainUnroled(frame, for: surface); return }
         dragIcon.move(to: pointerPresentationPosition)
         dragIcon.setVisible(true)
-        let scale = CGFloat(max(frame.scale, 1))
         presentAuxiliary(resolved, frame: frame, surface: surface,
-            logicalSize: CGSize(width: CGFloat(frame.width) / scale, height: CGFloat(frame.height) / scale),
+            logicalSize: frame.appKitPointSize,
             presenter: dragIcon)
     }
 
