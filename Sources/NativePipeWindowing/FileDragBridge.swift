@@ -45,13 +45,18 @@ final class FileDragBridge: NSObject, NSDraggingSource {
     private weak var pendingExportView: NSView?
     private var pendingExportEvent: NSEvent?
     private let reportError: (Error) -> Void
+    private let isLiveDrag: (NSView) -> Bool
     private var session: NSDraggingSession?
     private var dropped = false
     private var localDrop = false
 
-    init(bridge: WindowBridge, reportError: ((Error) -> Void)? = nil) {
+    init(bridge: WindowBridge, reportError: ((Error) -> Void)? = nil,
+         isLiveDrag: @escaping (NSView) -> Bool = { view in
+             NSEvent.pressedMouseButtons & 1 != 0 && view.window != nil
+         }) {
         self.bridge = bridge
         self.reportError = reportError ?? { [weak bridge] error in bridge?.reportFileTransferError(error) }
+        self.isLiveDrag = isLiveDrag
     }
 
     func receive(_ message: FileDragMessage) {
@@ -59,7 +64,8 @@ final class FileDragBridge: NSObject, NSDraggingSource {
         case .offered:
             Self.log.debug("Guest offered drag \(message.token)")
             guard session == nil, !dropped, bridge?.sharing != nil else { return }
-            clearExport()
+            // A drag can cross the boundary before Linux sends the offer.
+            if outgoing != 0 { clearExport() }
             outgoing = message.token; outgoingURLs = []
             let types = FileDragMessage.types(in: message.data)
             outgoingWanted = types.contains(FileDragMessage.fileList)
@@ -247,14 +253,20 @@ final class FileDragBridge: NSObject, NSDraggingSource {
     private func resumePendingExport() {
         guard let view = pendingExportView, let event = pendingExportEvent else { return }
         pendingExportView = nil; pendingExportEvent = nil
-        guard NSEvent.pressedMouseButtons & 1 != 0, view.window != nil else { clearExport(); return }
+        guard isLiveDrag(view) else { clearExport(); return }
         _ = beginExportIfNeeded(view: view, event: event)
     }
 
     func beginExportIfNeeded(view: NSView, event: NSEvent) -> Bool {
-        guard session == nil, outgoing != 0, !outgoingURLs.isEmpty || outgoingItem != nil,
-              let sharing = bridge?.sharing,
-              bridge?.containsGuestWindow(at: NSEvent.mouseLocation) == false else { return false }
+        guard session == nil, !dropped, let bridge, let sharing = bridge.sharing else { return false }
+        if bridge.containsGuestWindow(at: NSEvent.mouseLocation) {
+            pendingExportView = nil; pendingExportEvent = nil
+            return false
+        }
+        guard outgoing != 0, !outgoingURLs.isEmpty || outgoingItem != nil else {
+            pendingExportView = view; pendingExportEvent = event
+            return false
+        }
         let icons: [NSImage], writers: [any NSPasteboardWriting]
         func fileIcons(_ urls: [URL]) -> [NSImage] {
             urls.map { NSWorkspace.shared.icon(for: $0.hasDirectoryPath ? .folder : .data) }
@@ -291,7 +303,7 @@ final class FileDragBridge: NSObject, NSDraggingSource {
         var iconSide: CGFloat = 48
         if !outgoingURLs.isEmpty {
             iconSide = 32
-            if let size = bridge?.dragIconPointSize, size.width > 0, size.height > 0 {
+            if let size = bridge.dragIconPointSize, size.width > 0, size.height > 0 {
                 // The host uses a square file icon even when the Linux preview
                 // is rectangular. Fit it inside the preview's logical bounds.
                 iconSide = min(size.width, size.height, 48)
@@ -308,7 +320,7 @@ final class FileDragBridge: NSObject, NSDraggingSource {
         let taken = outgoingURLs.isEmpty ? outgoingWanted.first ?? FileDragMessage.fileList : FileDragMessage.fileList
         send(.init(.exportBegan, token: outgoing, data: Data(taken.utf8)))
         Self.log.debug("AppKit begins drag \(self.outgoing)")
-        bridge?.hideDragIcon()
+        bridge.hideDragIcon()
         session = view.beginDraggingSession(with: items, event: event, source: self)
         return true
     }

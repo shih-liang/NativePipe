@@ -574,7 +574,8 @@ public final class WindowBridge: NSObject {
     lazy var fileDrag = FileDragBridge(bridge: self)
 
     func containsGuestWindow(at point: NSPoint) -> Bool {
-        windows.values.contains { $0.window.map { $0.isVisible && $0.frame.contains(point) } ?? false }
+        let hitWindow = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)
+        return hitWindow > 0 && windows.values.contains { $0.window?.windowNumber == hitWindow }
     }
     func hideDragIcon() {
         dragExportSuppressed = true
@@ -1370,7 +1371,7 @@ public final class WindowBridge: NSObject {
             deferredPresentationRefresh.remove(surface)
         }
         recordActivationInput(command)
-        if case .pointerButton(_, _, false) = command { fileDrag.pointerReleased() }
+        if case .pointerButton(_, .left, false) = command { fileDrag.pointerReleased() }
         // Outgoing commands were the one direction with no trace, which made
         // "input does not work" impossible to localise from the logs alone.
         switch command {

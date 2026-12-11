@@ -41,6 +41,20 @@ final class FileDragBridgeTests: XCTestCase {
             data: FileTransferURLs.encode([try RemoteFileURL.make("/guest/folder.txt")])))
     }
 
+    func testBoundaryCrossingBeforeGuestOfferStartsDragWithoutFurtherMouseMotion() async throws {
+        _ = NSApplication.shared
+        let bridge = WindowBridge(frameSource: nil)
+        bridge.sharing = SharingSession(transport: DragRangeFiles())
+        let drag = FileDragBridge(bridge: bridge, isLiveDrag: { _ in true })
+        defer { drag.disconnect(); bridge.clipboard.stop() }
+
+        let view = DragRecordingView()
+        XCTAssertFalse(drag.beginExportIfNeeded(view: view, event: try event()))
+        try offer(drag)
+        try await until { !view.draggedItems.isEmpty }
+        XCTAssertTrue(view.draggedItems.first?.item is NSFilePromiseProvider)
+    }
+
     func testDirectoryURIWithoutSlashWaitsForMetadataThenDragsResolvedURL() async throws {
         _ = NSApplication.shared
         let bridge = WindowBridge(frameSource: nil), files = DragRangeFiles()
