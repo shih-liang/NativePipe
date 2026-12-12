@@ -427,7 +427,10 @@ int main(void) {
     test_unserved_request_is_cancelled();
     test_stalled_stream_and_cancel();
     test_release_cancels_and_close_wakes();
+    /* A stuck reader join must fail the stress test instead of hanging CI. */
+    alarm(60);
     test_close_during_writes_leaves_reused_descriptors_alone();
+    alarm(0);
     expect_protocol_error(bad_magic);
     expect_protocol_error(same_role);
     expect_protocol_error(wrong_parity);

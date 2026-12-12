@@ -2,6 +2,8 @@
 #include "np_file_session.h"
 #include "np_file_rpc.h"
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,7 +40,7 @@ struct np_file2_stream {
 };
 
 struct np_file2_session {
-    int socket;
+    int socket, wake[2];
     enum np_file2_role role;
     struct np_file2_handlers handlers;
     pthread_mutex_t lock;
@@ -58,10 +60,18 @@ struct np_file2_session {
 static void put32(unsigned char *p, uint32_t n) { np_file_put32(p, n); }
 static uint32_t get32(const unsigned char *p) { return np_file_u32(p); }
 
-static int read_all(int fd, void *bytes, size_t size) {
+static int read_all(struct np_file2_session *session, void *bytes, size_t size) {
     unsigned char *p = bytes;
     while (size) {
-        ssize_t n = read(fd, p, size);
+        ssize_t n = recv(session->socket, p, size, MSG_DONTWAIT);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd fds[] = {{session->socket, POLLIN, 0}, {session->wake[0], POLLIN, 0}};
+            int ready;
+            do { ready = poll(fds, 2, -1); } while (ready < 0 && errno == EINTR);
+            if (ready < 0) return -1;
+            if (fds[1].revents) { errno = ECONNRESET; return -1; }
+            continue;
+        }
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) { if (!n) errno = ECONNRESET; return -1; }
         p += n; size -= (size_t)n;
@@ -88,22 +98,26 @@ static void free_session(struct np_file2_session *session) {
     while (control) { struct control *next = control->next; free(control); control = next; }
     pthread_cond_destroy(&session->changed);
     pthread_mutex_destroy(&session->lock);
+    close(session->wake[0]);
+    close(session->wake[1]);
     free(session->buffer);
     free(session);
 }
 
-/* Locked. Marks the session failed; the caller shuts down the socket. */
-static int fail_locked(struct np_file2_session *session, int error) {
-    if (session->error) return 0;
+/* Locked. Wake stream waiters, the reader, and any blocked socket writer. */
+static void fail_locked(struct np_file2_session *session, int error) {
+    if (session->error) return;
     session->error = error ? error : ECONNRESET;
     pthread_cond_broadcast(&session->changed);
-    return 1;
+    /* On Darwin a concurrent Unix-socket shutdown need not wake a partial
+     * frame read. The pipe stays readable until teardown; only one byte is sent. */
+    while (write(session->wake[1], "", 1) < 0 && errno == EINTR) {}
+    shutdown(session->socket, SHUT_RDWR);
 }
 static void fail(struct np_file2_session *session, int error) {
     pthread_mutex_lock(&session->lock);
-    int first = fail_locked(session, error);
+    fail_locked(session, error);
     pthread_mutex_unlock(&session->lock);
-    if (first) shutdown(session->socket, SHUT_RDWR);
 }
 
 /* Locked. Queues a CANCEL for the control writer. */
@@ -113,7 +127,6 @@ static void queue_cancel(struct np_file2_session *session, uint32_t id) {
         ? calloc(1, sizeof(*control)) : NULL;
     if (!control) {
         fail_locked(session, session->pending_controls < NP_FILE2_MAX_PENDING_CONTROL ? ENOMEM : ENOBUFS);
-        shutdown(session->socket, SHUT_RDWR);
         return;
     }
     session->pending_controls++;
@@ -177,7 +190,7 @@ static int write_frame_unlocked(struct np_file2_session *session, uint8_t type, 
     session->writing = 0;
     pthread_cond_broadcast(&session->changed);
     if (result < 0) {
-        if (fail_locked(session, error)) shutdown(session->socket, SHUT_RDWR);
+        fail_locked(session, error);
         /* The session is gone; callers see a disconnect, whatever the socket said. */
         errno = ECONNRESET;
     }
@@ -305,14 +318,14 @@ static int dispatch(struct np_file2_session *session, uint8_t type, uint8_t flag
 static int read_frame(struct np_file2_session *session, uint8_t *type, uint8_t *flags,
                       uint32_t *id, uint32_t *length) {
     unsigned char header[NP_FILE2_HEADER];
-    if (read_all(session->socket, header, sizeof(header)) < 0) return -1;
+    if (read_all(session, header, sizeof(header)) < 0) return -1;
     *type = header[4]; *flags = header[5]; *id = get32(header + 8); *length = get32(header + 12);
     if (memcmp(header, "NP2F", 4) || header[6] || header[7] ||
         *type < NP_FILE2_HELLO || *type > NP_FILE2_CANCEL || *length > NP_FILE2_FRAME_MAX)
         return protocol_error();
     int may_end = *type == NP_FILE2_REQUEST || *type == NP_FILE2_RESPONSE || *type == NP_FILE2_DATA;
     if (*flags & ~(may_end ? NP_FILE2_END_STREAM : 0u)) return protocol_error();
-    return read_all(session->socket, session->buffer, *length);
+    return read_all(session, session->buffer, *length);
 }
 
 static void *reader(void *argument) {
@@ -348,6 +361,19 @@ struct np_file2_session *np_file2_session_start(int socket, enum np_file2_role r
     struct np_file2_session *session = calloc(1, sizeof(*session));
     unsigned char *buffer = malloc(NP_FILE2_FRAME_MAX);
     if (!session || !buffer) { free(session); free(buffer); close(socket); errno = ENOMEM; return NULL; }
+#ifdef __linux__
+    int rc = pipe2(session->wake, O_CLOEXEC);
+#else
+    int rc = pipe(session->wake);
+    if (rc == 0 && (fcntl(session->wake[0], F_SETFD, FD_CLOEXEC) < 0 ||
+                    fcntl(session->wake[1], F_SETFD, FD_CLOEXEC) < 0)) {
+        int error = errno; close(session->wake[0]); close(session->wake[1]);
+        errno = error; rc = -1;
+    }
+#endif
+    if (rc < 0) {
+        int error = errno; free(session); free(buffer); close(socket); errno = error; return NULL;
+    }
     session->socket = socket; session->role = role; session->buffer = buffer;
     if (handlers) session->handlers = *handlers;
     session->next_id = role == NP_FILE2_ROLE_HOST ? 2 : 1;
