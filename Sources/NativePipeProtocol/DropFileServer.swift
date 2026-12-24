@@ -100,6 +100,9 @@ public final class DropFileServer: @unchecked Sendable {
         let root: String
         let created: timespec
         let scoped: Bool
+        // A missing or moved bookmark is never replaced with a grant by path.
+        // Keep the record for inventory, stale handles and a later suspension.
+        var unavailableBookmark: Data?
         let staging: URL
         /// The guest unlinked or renamed away the dropped name; the Mac file stays.
         var hidden = false
@@ -138,7 +141,7 @@ public final class DropFileServer: @unchecked Sendable {
     private final class OpenFile {
         /// -1 while the VM is paused, and once the handle went stale.
         var descriptor: Int32
-        let path: String
+        var path: String
         let accessMode: Int32
         /// How to open `path` again after a pause: the original flags without
         /// creating or truncating anything.
@@ -155,6 +158,7 @@ public final class DropFileServer: @unchecked Sendable {
         var flockMode: Int32 = 0
         /// Lock owners whose POSIX locks were taken through this handle.
         var owners: Swift.Set<UInt64> = []
+        var lockKeys: [LockKey] { owners.map { LockKey(device: device, inode: inode, owner: $0) } }
         init(_ descriptor: Int32, path: String, flags: Int32, device: Int32, inode: UInt64, drop: Drop) {
             self.descriptor = descriptor; self.path = path; self.accessMode = flags & O_ACCMODE
             self.reopenFlags = flags & ~(O_CREAT | O_EXCL | O_TRUNC)
@@ -162,16 +166,23 @@ public final class DropFileServer: @unchecked Sendable {
         }
     }
     /// A guest lock owner's POSIX locks on one file, as OFD locks on one descriptor.
-    private struct LockKey: Hashable { let device: Int32; let inode: UInt64; let owner: UInt64 }
-    private struct LockRange: Equatable { var start: UInt64, end: UInt64, type: UInt32 }
+    private struct LockKey: Hashable, Codable { let device: Int32; let inode: UInt64; let owner: UInt64 }
+    private struct LockRange: Codable, Equatable { var start: UInt64, end: UInt64, type: UInt32 }
     /// One owner's descriptor and the ranges it holds, kept so the locks can be
     /// taken again after a pause. `serial` keeps the ranges in step with the kernel.
     private final class OwnerLocks {
         var descriptor: Int32
-        let path: String
+        var path: String
         let flags: Int32
         var ranges: [LockRange] = []
         let serial = NSLock()
+        func retire() {
+            serial.withLock {
+                guard descriptor >= 0 else { return }
+                DropFileServer.unlockAndClose(descriptor)
+                descriptor = -1
+            }
+        }
         init(_ descriptor: Int32, path: String, flags: Int32) { self.descriptor = descriptor; self.path = path; self.flags = flags }
     }
 
@@ -180,22 +191,43 @@ public final class DropFileServer: @unchecked Sendable {
     private var drops: [String: Drop] = [:]
     private var handles: [UInt64: OpenFile] = [:]
     private var lockFiles: [LockKey: OwnerLocks] = [:]
-    private var nextHandle: UInt64 = 1
+    // A legacy image may still have live low-numbered FUSE handles but no
+    // saved counter. Fresh servers start in independent high ranges.
+    private let firstHandle: UInt64
+    private var nextHandle: UInt64
     private var session: FileSession?
     private var mount: String?
+    private var lastMount: String?
+    /// A restored FUSE mount already has these handles. Only its first
+    /// connection inherits them, and only after announcing the same mount.
+    private var restoringMount: String?
+    private var stopped = false
     /// Between `pause` and `resume`: requests on handles wait.
     private var paused = false
+    private var changingPaths = 0
 
     /// Files a guest creates next to a drop are kept under `stagingDirectory`
     /// (one directory per drop, removed with it).
     public init(stagingDirectory: URL? = nil) {
+        firstHandle = UInt64.random(in: (1 << 62)..<(1 << 63))
+        nextHandle = firstHandle
         stagingRoot = stagingDirectory ?? FileManager.default.temporaryDirectory
             .appendingPathComponent("nativepipe-drops-" + UUID().uuidString, isDirectory: true)
     }
 
-    deinit {
+    deinit { stop() }
+
+    /// End this server's ownership exactly once. A suspended VM (including
+    /// one whose restore failed) still owns the files beside each drop.
+    public func stop(preservingStaging: Bool = false) {
+        let end = lock.withLock {
+            guard !stopped else { return false }
+            stopped = true
+            return true
+        }
+        guard end else { return }
         detach()
-        removeAll()
+        forgetAll(preservingStaging: preservingStaging)
     }
 
     /// The guest's mount path, known once a session announced it.
@@ -203,45 +235,40 @@ public final class DropFileServer: @unchecked Sendable {
     public var isReady: Bool { lock.withLock { session != nil && mount != nil } }
     public var tokens: [String] { lock.withLock { Array(drops.keys) } }
 
-    /// Serves a guest connection, replacing any previous one; its handles close.
+    /// Serves a guest connection. Only a suspended mount can inherit handles.
     /// `onClose` runs when this session ends, unless a newer one replaced it.
     public func attach(_ connection: SocketConnection, onClose: (@Sendable (Error) -> Void)? = nil) {
         let current = SessionBox()
         let session = FileSession(
             connection: connection, role: .host,
             onRequest: { [weak self] stream, opcode, body in
-                guard let self else { stream.cancel(); return }
-                Task { await self.serve(stream, opcode, body) }
-            },
-            onNotification: { [weak self] opcode, body in self?.notified(opcode, body) },
-            onClose: { [weak self] error in
-                guard let self else { return }
-                let ended: Bool = self.lock.withLock {
-                    guard let session = current.session, self.session === session else { return false }
-                    self.session = nil; self.mount = nil
-                    return true
+                guard let self, let session = current.session,
+                      self.lock.withLock({ self.session === session && self.restoringMount == nil }) else {
+                    stream.cancel(); return
                 }
-                guard ended else { return }
-                self.closeHandles()
+                Task { await self.serve(stream, opcode, body, session: session) }
+            },
+            onNotification: { [weak self] opcode, body in
+                if let session = current.session { self?.notified(opcode, body, session: session) }
+            },
+            onClose: { [weak self] error in
+                guard let self, let session = current.session,
+                      self.replaceSession(with: nil, ending: session) else { return }
                 onClose?(error)
             })
         current.session = session
-        let previous: FileSession? = lock.withLock {
-            defer { self.session = session; mount = nil }
-            return self.session
-        }
-        previous?.close()
-        closeHandles()
+        guard replaceSession(with: session) else { session.close(); return }
         session.start()
     }
 
     public func detach() {
-        let previous: FileSession? = lock.withLock {
-            defer { session = nil; mount = nil }
-            return session
-        }
-        previous?.close()
-        closeHandles()
+        _ = replaceSession(with: nil)
+    }
+
+    /// End a failed dial without consuming a pending restored mount. If
+    /// MOUNTED won the race with the timeout, leave the live session alone.
+    public func detachIfUnmounted() -> Bool {
+        replaceSession(with: nil, onlyIfUnmounted: true)
     }
 
     // MARK: Pausing
@@ -253,7 +280,7 @@ public final class DropFileServer: @unchecked Sendable {
     /// finish first; requests arriving meanwhile wait for `resume`.
     public func pause() async {
         lock.withLock { paused = true }
-        while lock.withLock({ paused && handles.values.contains { $0.users > 0 } }) {
+        while lock.withLock({ paused && (changingPaths > 0 || handles.values.contains { $0.users > 0 }) }) {
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
         let (files, owners): ([Int32], [Int32]) = lock.withLock {
@@ -291,7 +318,12 @@ public final class DropFileServer: @unchecked Sendable {
                     var request = Self.flock(range.start, range.end, range.type)
                     return fcntl(descriptor, F_OFD_SETLK, &request) == 0
                 }) {
-                    lock.withLock { owner.descriptor = descriptor }
+                    let keep = lock.withLock {
+                        guard lockFiles[key] === owner else { return false }
+                        owner.descriptor = descriptor
+                        return true
+                    }
+                    if !keep { Self.unlockAndClose(descriptor) }
                 } else {
                     if descriptor >= 0 { Self.unlockAndClose(descriptor) }
                     lost.append(key)
@@ -329,6 +361,14 @@ public final class DropFileServer: @unchecked Sendable {
         return descriptor
     }
 
+    /// O_NOFOLLOW_ANY needs the actual directory path. Foundation may
+    /// shorten /private/var to /var, which itself is a symlink.
+    private static func realPath(_ url: URL) -> String? {
+        guard let resolved = realpath(url.path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
     /// Makes a regular file or a folder available to the guest. Returns its
     /// guest URL, or nil when no guest mount is ready or the item is neither.
     public func share(_ url: URL) -> URL? {
@@ -341,32 +381,54 @@ public final class DropFileServer: @unchecked Sendable {
         guard isDirectory || info.st_mode & S_IFMT == S_IFREG else { return nil }
         // Everything below a folder resolves beneath its real path; nothing
         // inside it is followed out through a symbolic link.
-        var root = url.path
-        if isDirectory {
-            guard let resolved = realpath(url.path, nil) else { return nil }
-            root = String(cString: resolved); free(resolved)
-        }
+        guard let root = isDirectory ? Self.realPath(url) : url.path else { return nil }
         let token = UUID().uuidString
         let scoped = url.startAccessingSecurityScopedResource()
         let drop = Drop(url: url, name: name, isDirectory: isDirectory, root: root, created: Self.now(), scoped: scoped,
                         staging: stagingRoot.appendingPathComponent(token, isDirectory: true))
-        lock.withLock { drops[token] = drop }
+        let shared = lock.withLock {
+            guard !paused, !stopped, self.mount == mount else { return false }
+            drops[token] = drop
+            return true
+        }
+        guard shared else {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            return nil
+        }
         return try? RemoteFileURL.make(mount + "/" + token + "/" + name, isDirectory: isDirectory)
     }
 
     /// Forgets a drop and deletes the files the guest created beside it.
     public func remove(token: String) {
-        guard let drop = lock.withLock({ drops.removeValue(forKey: token) }) else { return }
+        let removed: (Drop, [OpenFile], [OwnerLocks])? = lock.withLock {
+            guard let drop = drops.removeValue(forKey: token) else { return nil }
+            let revoked = handles.filter { $0.value.drop === drop }
+            for (id, file) in revoked {
+                handles[id] = nil
+                file.released = true
+            }
+            // The same inode can also be open through a different grant.
+            var keys = Swift.Set(revoked.values.flatMap(\.lockKeys))
+            for file in handles.values { keys.subtract(file.lockKeys) }
+            return (drop, Array(revoked.values), keys.compactMap { lockFiles.removeValue(forKey: $0) })
+        }
+        guard let (drop, files, owners) = removed else { return }
+        owners.forEach { $0.retire() }
+        files.forEach(releaseFile)
         forget(drop)
     }
 
     public func removeAll() {
+        forgetAll(preservingStaging: false)
+    }
+
+    private func forgetAll(preservingStaging: Bool) {
         let all: [Drop] = lock.withLock {
             defer { drops.removeAll() }
             return Array(drops.values)
         }
-        all.forEach(forget)
-        try? FileManager.default.removeItem(at: stagingRoot)
+        for drop in all where drop.scoped { drop.url.stopAccessingSecurityScopedResource() }
+        if !preservingStaging { try? FileManager.default.removeItem(at: stagingRoot) }
     }
 
     // MARK: Inventory and reclamation
@@ -406,7 +468,7 @@ public final class DropFileServer: @unchecked Sendable {
         for item in items.sorted(by: { $0.lastUsed < $1.lastUsed }) where item.openFiles == 0 {
             let expired = now.timeIntervalSince(item.lastUsed) >= idleLimit
             guard expired || staged > stagedLimit else { continue }
-            if removeIfIdle(item.token) {
+            if removeIfIdle(item.token, reclaiming: true) {
                 removed.append(item.token)
                 staged -= min(staged, item.stagedBytes)
             }
@@ -420,9 +482,14 @@ public final class DropFileServer: @unchecked Sendable {
         inventory().filter { $0.openFiles == 0 }.compactMap { removeIfIdle($0.token) ? $0.token : nil }
     }
 
-    private func removeIfIdle(_ token: String) -> Bool {
+    private func removeIfIdle(_ token: String, reclaiming: Bool = false) -> Bool {
         guard let drop: Drop = lock.withLock({
+            guard !stopped, !(reclaiming && paused) else { return nil }
             guard let drop = drops[token], drop.openFiles == 0 else { return nil }
+            // A draft may be the only remaining copy after losing the Mac
+            // grant. Only an explicit removal can discard it.
+            if reclaiming, drop.unavailableBookmark != nil, !drop.isDirectory,
+               FileManager.default.fileExists(atPath: drop.staging.path) { return nil }
             drops[token] = nil
             return drop
         }) else { return false }
@@ -446,25 +513,54 @@ public final class DropFileServer: @unchecked Sendable {
 
     // MARK: Requests
 
-    private func notified(_ opcode: UInt16, _ body: Data) {
+    private func notified(_ opcode: UInt16, _ body: Data, session: FileSession) {
         guard opcode == Notification.mounted, let path = String(data: body, encoding: .utf8),
               path.hasPrefix("/"), !path.contains("\0"), path.utf8.count < 256 else { return }
-        lock.withLock { mount = path }
+        let mismatch = lock.withLock {
+            guard self.session === session else { return false }
+            if let restoringMount, restoringMount != path { return true }
+            restoringMount = nil
+            mount = path
+            lastMount = path
+            return false
+        }
+        // A different Linux user must not inherit the saved grants.
+        if mismatch { session.close() }
     }
 
-    private func serve(_ stream: FileSessionStream, _ opcode: UInt16, _ body: Data) async {
-        let body = Data(body)
+    private func serve(_ stream: FileSessionStream, _ opcode: UInt16, _ body: Data, session: FileSession) async {
+        // Handle I/O already waits in acquire(). Also drain operations that
+        // can publish a new handle, change a name or drop a handle. Do not
+        // wait for a blocked SETLKW or for DATA from a frozen guest.
+        let changesPaths = [Opcode.open, Opcode.create, Opcode.release, Opcode.unlink, Opcode.rename,
+                            Opcode.rmdir, Opcode.mkdir, Opcode.symlink].contains(opcode) ||
+            (opcode == Opcode.setattr && body.count >= Self.setattrSize &&
+                FileSession.decode32(body, at: 0) & Set.handle == 0)
+        if changesPaths {
+            while !lock.withLock({
+                guard !paused else { return false }
+                changingPaths += 1
+                return true
+            }) {
+                if stream.isCancelled { return }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+        }
+        let reply: Reply
         do {
-            let reply: Reply
+            // Never wait for a frozen guest to drain the response socket.
+            defer { if changesPaths { lock.withLock { changingPaths -= 1 } } }
+            guard lock.withLock({ self.session === session }) else { return }
+            let body = Data(body)
             switch opcode {
             case Opcode.lookup: reply = await lookup(body)
             case Opcode.list: reply = await list(body)
-            case Opcode.open: reply = await open(body)
+            case Opcode.open: reply = await open(body, session: session)
             case Opcode.read: reply = await read(body)
             case Opcode.release: reply = release(body)
             case Opcode.write: reply = await write(body, stream)
             case Opcode.setattr: reply = await setattr(body)
-            case Opcode.create: reply = await create(body)
+            case Opcode.create: reply = await create(body, session: session)
             case Opcode.unlink: reply = await unlink(body)
             case Opcode.rename: reply = await rename(body)
             case Opcode.fsync: reply = await fsync(body)
@@ -477,6 +573,8 @@ public final class DropFileServer: @unchecked Sendable {
             case Opcode.readlink: reply = await readLink(body)
             default: reply = .status(Status.einval)
             }
+        }
+        do {
             switch reply {
             case .status(let status): try await stream.respond(status: status, end: true)
             case .body(let data): try await stream.respond(body: data, end: true)
@@ -504,6 +602,7 @@ public final class DropFileServer: @unchecked Sendable {
 
     private func resolve(_ token: String, _ name: String) -> Target? {
         guard let drop = lock.withLock({ drops[token] }) else { return nil }
+        if drop.unavailableBookmark != nil && (drop.isDirectory || name == drop.name) { return nil }
         if name.isEmpty { return .directory(drop) }
         let components = name.split(separator: "/", omittingEmptySubsequences: false)
         if drop.isDirectory {
@@ -544,7 +643,7 @@ public final class DropFileServer: @unchecked Sendable {
         case .directory:
             return await Self.io {
                 var entries: [Data] = []
-                if !hidden, let attributes = try? Self.attributes(drop.url.path) {
+                if !hidden, drop.unavailableBookmark == nil, let attributes = try? Self.attributes(drop.url.path) {
                     entries.append(Self.entry(drop.name, attributes))
                 }
                 let staged = (try? FileManager.default.contentsOfDirectory(atPath: drop.staging.path)) ?? []
@@ -586,20 +685,22 @@ public final class DropFileServer: @unchecked Sendable {
         return entries
     }
 
-    private func open(_ body: Data) async -> Reply {
+    private func open(_ body: Data, session: FileSession) async -> Reply {
         guard body.count >= 4, let (token, name) = Self.path(body.dropFirst(4)) else { return .status(Status.einval) }
         guard let target = resolve(token, name) else { return .status(Status.enoent) }
         guard let path = target.path else { return .status(Status.eisdir) }
         var flags = Self.openFlags(FileSession.decode32(body, at: 0))
         if case .inside = target { flags |= O_NOFOLLOW_ANY }
-        return await openFile(path, flags: flags, mode: 0, drop: target.drop)
+        if case .staged = target { flags |= O_NOFOLLOW }
+        return await openFile(path, flags: flags, mode: 0, drop: target.drop, session: session)
     }
 
-    private func create(_ body: Data) async -> Reply {
+    private func create(_ body: Data, session: FileSession) async -> Reply {
         guard body.count >= 8, let (token, name) = Self.path(body.dropFirst(8)), !name.isEmpty else {
             return .status(Status.einval)
         }
         guard let drop = lock.withLock({ drops[token] }) else { return .status(Status.enoent) }
+        if drop.unavailableBookmark != nil && (drop.isDirectory || name == drop.name) { return .status(Status.enoent) }
         let linux = FileSession.decode32(body, at: 0)
         let mode = mode_t(FileSession.decode32(body, at: 4) & 0o7777)
         var flags = Self.openFlags(linux) | O_CREAT
@@ -608,23 +709,24 @@ public final class DropFileServer: @unchecked Sendable {
             // Inside a dropped folder, files are created in the Mac folder itself.
             guard case .inside(_, let path, let top)? = resolve(token, name) else { return .status(Status.eperm) }
             if top { return .status(Status.eexist) }
-            return await openFile(path, flags: flags | O_NOFOLLOW_ANY, mode: mode, drop: drop)
+            return await openFile(path, flags: flags | O_NOFOLLOW_ANY, mode: mode, drop: drop, session: session)
         }
         if name == drop.name {
             // The dropped name is the Mac file. While the guest sees it, this is
             // an open; after the guest removed it, the name starts out empty again.
             let hidden = lock.withLock { drop.hidden }
             if hidden { flags = (flags & ~O_EXCL) | O_TRUNC }
-            let reply = await openFile(drop.url.path, flags: flags, mode: mode, drop: drop)
+            let reply = await openFile(drop.url.path, flags: flags, mode: mode, drop: drop, session: session)
             if case .body = reply { lock.withLock { drop.hidden = false } }
             return reply
         }
+        guard Self.validName(name) else { return .status(Status.einval) }
         do { try FileManager.default.createDirectory(at: drop.staging, withIntermediateDirectories: true) }
         catch { return .status(Status.eio) }
-        return await openFile(drop.staging.appendingPathComponent(name).path, flags: flags | O_NOFOLLOW, mode: mode, drop: drop)
+        return await openFile(drop.staging.appendingPathComponent(name).path, flags: flags | O_NOFOLLOW, mode: mode, drop: drop, session: session)
     }
 
-    private func openFile(_ path: String, flags: Int32, mode: mode_t, drop: Drop) async -> Reply {
+    private func openFile(_ path: String, flags: Int32, mode: mode_t, drop: Drop, session: FileSession) async -> Reply {
         let opened: Reply = await Self.io {
             let descriptor = Darwin.open(path, flags | O_CLOEXEC | O_NONBLOCK, mode)
             try Self.check(descriptor)
@@ -643,7 +745,8 @@ public final class DropFileServer: @unchecked Sendable {
         guard fstat(descriptor, &info) == 0 else { Darwin.close(descriptor); return .status(Status.eio) }
         let handle: UInt64? = lock.withLock {
             // A handle belongs to the session that opened it.
-            guard session != nil else { return nil }
+            guard self.session === session, drops[drop.staging.lastPathComponent] === drop,
+                  nextHandle < UInt64.max else { return nil }
             let handle = nextHandle; nextHandle += 1
             handles[handle] = OpenFile(descriptor, path: path, flags: flags, device: info.st_dev, inode: info.st_ino, drop: drop)
             drop.openFiles += 1; drop.lastUsed = Date()
@@ -757,6 +860,24 @@ public final class DropFileServer: @unchecked Sendable {
         }
     }
 
+    /// Follow only renames we performed for this guest. Reopen still checks
+    /// dev/inode, so a replacement at the destination cannot inherit an fd.
+    private func recordRename(_ drop: Drop, from: String, to: String) {
+        func renamed(_ path: String) -> String {
+            if path == from { return to }
+            if drop.isDirectory, path.hasPrefix(from + "/") { return to + path.dropFirst(from.count) }
+            return path
+        }
+        lock.withLock {
+            for file in handles.values where file.drop === drop {
+                file.path = renamed(file.path)
+                for key in file.lockKeys {
+                    if let owner = lockFiles[key] { owner.path = renamed(owner.path) }
+                }
+            }
+        }
+    }
+
     private func rename(_ body: Data) async -> Reply {
         guard body.count >= 6 + Self.tokenLength else { return .status(Status.einval) }
         let flags = FileSession.decode32(body, at: 0)
@@ -774,7 +895,7 @@ public final class DropFileServer: @unchecked Sendable {
             // The dropped folder itself stays where the Mac has it.
             if fromTop || toTop { return .status(Status.ebusy) }
             let exclusive = flags & RenameFlag.noReplace != 0
-            return await Self.io {
+            let reply = await Self.io {
                 try Self.atParent(from) { fromDirectory, fromName in
                     try Self.atParent(to) { toDirectory, toName in
                         try Self.check(renameatx_np(fromDirectory, fromName, toDirectory, toName,
@@ -783,7 +904,11 @@ public final class DropFileServer: @unchecked Sendable {
                 }
                 return .status(0)
             }
+            if case .status(0) = reply { recordRename(drop, from: from, to: to) }
+            return reply
         }
+        guard Self.validName(oldName), Self.validName(newName) else { return .status(Status.einval) }
+        if newName == drop.name, drop.unavailableBookmark != nil { return .status(Status.enoent) }
         guard let source = resolve(token, oldName) else { return .status(Status.enoent) }
         if oldName == newName { return .status(0) }
         let replacing = resolve(token, newName) != nil
@@ -794,11 +919,16 @@ public final class DropFileServer: @unchecked Sendable {
             // Saving over the dropped name replaces the Mac file, as a Mac app's
             // safe save would.
             let reply = await Self.io { try Self.replace(drop.url, with: url); return .status(0) }
-            if case .status(0) = reply { lock.withLock { drop.hidden = false } }
+            if case .status(0) = reply {
+                recordRename(drop, from: url.path, to: drop.url.path)
+                lock.withLock { drop.hidden = false }
+            }
             return reply
         case .staged(_, let url):
             let destination = drop.staging.appendingPathComponent(newName).path, origin = url.path
-            return await Self.io { try Self.check(Darwin.rename(origin, destination)); return .status(0) }
+            let reply = await Self.io { try Self.check(Darwin.rename(origin, destination)); return .status(0) }
+            if case .status(0) = reply { recordRename(drop, from: origin, to: destination) }
+            return reply
         case .original:
             // Moving the dropped name aside (a backup, say) keeps the Mac file
             // where it is: the guest's new name gets a copy, the old one is gone.
@@ -828,9 +958,7 @@ public final class DropFileServer: @unchecked Sendable {
         let key = LockKey(device: file.device, inode: file.inode, owner: owner)
         // The owner's POSIX locks end, as with close(2), stale handle or not.
         // Unlock explicitly: the descriptor may share its open file with the handle.
-        if let owner = lock.withLock({ lockFiles.removeValue(forKey: key) }), owner.descriptor >= 0 {
-            Self.unlockAndClose(owner.descriptor)
-        }
+        lock.withLock { lockFiles.removeValue(forKey: key) }?.retire()
         return .status(0)
     }
 
@@ -934,10 +1062,14 @@ public final class DropFileServer: @unchecked Sendable {
         // flock(2) has no query; FUSE never asks one, but answer "unlocked".
         if request.flags & LockFlag.flock != 0 { return .body(Self.lockReply(nil, request)) }
         return await using(request.handle) { file in
-            let descriptor = try self.lockDescriptor(file, owner: request.owner, create: false)?.descriptor ?? file.descriptor
+            let owner = try self.lockDescriptor(file, owner: request.owner, create: false)
             var query = request.flock
             if query.l_type == Int16(F_UNLCK) { query.l_type = Int16(F_WRLCK) }
-            try Self.check(fcntl(descriptor, F_OFD_GETLK, &query))
+            if let owner {
+                try owner.serial.withLock { try Self.check(fcntl(owner.descriptor, F_OFD_GETLK, &query)) }
+            } else {
+                try Self.check(fcntl(file.descriptor, F_OFD_GETLK, &query))
+            }
             return .body(Self.lockReply(query.l_type == Int16(F_UNLCK) ? nil : query, request))
         }
     }
@@ -963,7 +1095,6 @@ public final class DropFileServer: @unchecked Sendable {
                     try Self.check(fcntl(owner.descriptor, F_OFD_SETLK, &lock))
                     owner.ranges = Self.applying(owner.ranges, request.start, request.end, request.type)
                 }
-                self.lock.withLock { _ = file.owners.insert(request.owner) }
                 return .status(0)
             }
             guard wait, case .status(let status) = reply, status == Status.eagain else { return reply }
@@ -978,21 +1109,30 @@ public final class DropFileServer: @unchecked Sendable {
     /// POSIX ownership (one owner, any number of opens) instead of per-open.
     private func lockDescriptor(_ file: OpenFile, owner: UInt64, create: Bool) throws -> OwnerLocks? {
         let key = LockKey(device: file.device, inode: file.inode, owner: owner)
-        if let existing = lock.withLock({ lockFiles[key] }) { return existing }
+        if let existing = lock.withLock({ () -> OwnerLocks? in
+            guard !file.released, let existing = lockFiles[key] else { return nil }
+            if create { file.owners.insert(owner) }
+            return existing
+        }) { return existing }
         guard create else { return nil }
         // Reopen by path when that is still the same file; otherwise the open
         // file itself (renamed or replaced since) carries the owner's locks.
         let flags = file.accessMode | O_NOFOLLOW
-        var descriptor = Self.reopen(file.path, flags, device: file.device, inode: file.inode)
+        let path = lock.withLock { file.path }
+        var descriptor = Self.reopen(path, flags, device: file.device, inode: file.inode)
         if descriptor < 0 { descriptor = fcntl(file.descriptor, F_DUPFD_CLOEXEC, 0) }
         try Self.check(descriptor)
-        let created = OwnerLocks(descriptor, path: file.path, flags: flags)
-        let stored: OwnerLocks = lock.withLock {
+        let created = OwnerLocks(descriptor, path: path, flags: flags)
+        let stored: OwnerLocks? = lock.withLock {
+            guard !file.released else { return nil }
+            file.owners.insert(owner)
+            created.path = file.path
             if let raced = lockFiles[key] { return raced }
             lockFiles[key] = created
             return created
         }
         if stored !== created { Darwin.close(descriptor) }
+        guard let stored else { throw StatusError(Status.ebadf) }
         return stored
     }
 
@@ -1059,21 +1199,35 @@ public final class DropFileServer: @unchecked Sendable {
         if descriptor >= 0 { Darwin.close(descriptor) }
     }
 
-    /// The session ended: every open file and every lock it held goes, and
-    /// nothing is left to take back after a pause.
-    private func closeHandles() {
-        let (files, locks): ([OpenFile], [Int32]) = lock.withLock {
-            defer { handles.removeAll(); lockFiles.removeAll(); paused = false }
+    /// Retire the session and its handles under one lock. A late close
+    /// callback must never close files opened on a replacement connection.
+    private func replaceSession(with next: FileSession?, ending expected: FileSession? = nil,
+                                onlyIfUnmounted: Bool = false) -> Bool {
+        let retired: (FileSession?, [OpenFile], [OwnerLocks])? = lock.withLock {
+            if onlyIfUnmounted, mount != nil { return nil }
+            if let expected, session !== expected { return nil }
+            if stopped, next != nil { return nil }
+            let previous = session
+            session = next
+            mount = nil
+            // Dial attempts before MOUNTED do not own the saved handles.
+            // An explicit detach still releases them. The VM's pause state
+            // is independent of whether there is a live socket.
+            if restoringMount != nil && (next != nil || expected != nil || onlyIfUnmounted) { return (previous, [], []) }
+            defer { handles.removeAll(); lockFiles.removeAll() }
             let now = Date()
-            for file in handles.values { file.drop.openFiles -= 1; file.drop.lastUsed = now }
-            let locks = lockFiles.values.compactMap { owner -> Int32? in
-                defer { owner.descriptor = -1 }
-                return owner.descriptor >= 0 ? owner.descriptor : nil
+            for file in handles.values {
+                file.released = true
+                file.drop.openFiles -= 1
+                file.drop.lastUsed = now
             }
-            return (Array(handles.values), locks)
+            return (previous, Array(handles.values), Array(lockFiles.values))
         }
-        locks.forEach(Self.unlockAndClose)
+        guard let (previous, files, locks) = retired else { return false }
+        if expected == nil { previous?.close() }
+        locks.forEach { $0.retire() }
         files.forEach(releaseFile)
+        return true
     }
 
     private static func unlockAndClose(_ descriptor: Int32) {
@@ -1240,6 +1394,222 @@ public final class DropFileServer: @unchecked Sendable {
             default: return eio
             }
         }
+    }
+}
+
+// MARK: - One-shot VM suspension
+
+extension DropFileServer {
+    private struct Snapshot: Codable {
+        let version: Int
+        let mount: String
+        let nextHandle: UInt64
+        var drops: [String: SavedDrop]
+        var handles: [SavedFile]
+        var locks: [LockKey: SavedLocks]
+    }
+
+    private struct SavedDrop: Codable {
+        let name: String, source: String
+        let directory: Bool, hidden: Bool
+        let seconds: Int, nanoseconds: Int
+        let lastUsed: Date
+        let bookmark: Data
+    }
+
+    private struct SavedFile: Codable {
+        let handle: UInt64, token: String
+        /// Empty for the original, one name for a staged file, otherwise
+        /// relative to the granted folder. Never an independent Mac path.
+        let relative: String
+        let mode: Int32, append: Bool
+        let device: Int32, inode: UInt64
+        let stale: Bool, flock: Int32
+        let owners: Swift.Set<UInt64>
+    }
+
+    private struct SavedLocks: Codable {
+        let mode: Int32
+        let ranges: [LockRange]
+    }
+
+    private static func decodeSnapshot(_ data: Data) throws -> Snapshot {
+        let saved = try PropertyListDecoder().decode(Snapshot.self, from: data)
+        let corrupt = CocoaError(.fileReadCorruptFile)
+        guard saved.version == 1, saved.nextHandle > 0, saved.nextHandle < UInt64.max,
+              saved.mount.hasPrefix("/"), !saved.mount.contains("\0"), saved.mount.utf8.count < 256 else { throw corrupt }
+        for (token, item) in saved.drops {
+            guard UUID(uuidString: token)?.uuidString == token, Self.validName(item.name),
+                  item.source.hasPrefix("/"), !item.source.contains("\0"),
+                  (0..<1_000_000_000).contains(item.nanoseconds) else { throw corrupt }
+        }
+        return saved
+    }
+
+    /// A stopped VM has no server. The manager must be able to inspect and
+    /// revoke saved grants without resolving bookmarks or acquiring locks.
+    public static func suspendedInventory(_ data: Data, stagingDirectory: URL) throws -> [DropInfo] {
+        let saved = try decodeSnapshot(data)
+        try checkStagingDirectory(stagingDirectory)
+        var counts: [String: Int] = [:]
+        for file in saved.handles { counts[file.token, default: 0] += 1 }
+        return try saved.drops.map { token, drop in
+            let stage = stagingDirectory.appendingPathComponent(token, isDirectory: true)
+            try checkStagingDirectory(stage)
+            return DropInfo(token: token, name: drop.name, source: URL(fileURLWithPath: drop.source),
+                            openFiles: counts[token, default: 0], lastUsed: drop.lastUsed,
+                            stagedBytes: allocatedBytes(stage))
+        }.sorted { $0.lastUsed > $1.lastUsed }
+    }
+
+    /// The caller commits this data before deleting any revoked staging.
+    /// Retain the handle counter even if the last token was removed.
+    public static func removingSuspendedDrops(_ tokens: Swift.Set<String>, from data: Data) throws -> Data {
+        var saved = try decodeSnapshot(data)
+        saved.drops = saved.drops.filter { !tokens.contains($0.key) }
+        saved.handles.removeAll { tokens.contains($0.token) }
+        var retained = Swift.Set<LockKey>()
+        for file in saved.handles {
+            for owner in file.owners {
+                retained.insert(LockKey(device: file.device, inode: file.inode, owner: owner))
+            }
+        }
+        saved.locks = saved.locks.filter { retained.contains($0.key) }
+        return try PropertyListEncoder().encode(saved)
+    }
+
+    /// Call after pause, off the main thread. The VM host creates its own
+    /// durable grants while the original drag's access is still active.
+    /// A failure to save one fails suspension, leaving the live server intact.
+    public func suspendedState() throws -> Data? {
+        let (entries, snapshot) = try lock.withLock { () throws -> ([(String, Drop, Bool, Date)], Snapshot?) in
+            guard !drops.isEmpty || nextHandle != firstHandle else { return ([], nil) }
+            guard !stopped, paused, changingPaths == 0, let savedMount = restoringMount ?? lastMount,
+                  handles.values.allSatisfy({ $0.descriptor < 0 && $0.users == 0 }),
+                  lockFiles.values.allSatisfy({ $0.descriptor < 0 }) else { throw POSIXError(.EBUSY) }
+            let entries = drops.map { ($0.key, $0.value, $0.value.hidden, $0.value.lastUsed) }
+            let files = handles.compactMap { handle, file -> SavedFile? in
+                let drop = file.drop, token = drop.staging.lastPathComponent
+                guard drops[token] === drop else { return nil } // manually revoked
+                let relative = drop.isDirectory ? String(file.path.dropFirst(drop.root.count + 1))
+                    : file.path == drop.url.path ? "" : (file.path as NSString).lastPathComponent
+                return SavedFile(handle: handle, token: token, relative: relative,
+                                 mode: file.accessMode, append: file.reopenFlags & O_APPEND != 0,
+                                 device: file.device, inode: file.inode, stale: file.stale,
+                                 flock: file.flockMode, owners: file.owners)
+            }
+            let locks = lockFiles.compactMapValues { owner in
+                owner.ranges.isEmpty ? nil : SavedLocks(mode: owner.flags & O_ACCMODE, ranges: owner.ranges)
+            }
+            return (entries, Snapshot(version: 1, mount: savedMount, nextHandle: nextHandle,
+                                      drops: [:], handles: files, locks: locks))
+        }
+        guard var snapshot else { return nil }
+        for (token, drop, hidden, used) in entries {
+            let bookmark = try drop.unavailableBookmark ?? drop.url.bookmarkData(options: .withSecurityScope)
+            let path = drop.isDirectory || drop.unavailableBookmark != nil ? drop.root : Self.realPath(drop.url) ?? drop.url.path
+            snapshot.drops[token] = SavedDrop(name: drop.name, source: path, directory: drop.isDirectory,
+                hidden: hidden, seconds: drop.created.tv_sec, nanoseconds: drop.created.tv_nsec,
+                lastUsed: used, bookmark: bookmark)
+        }
+        return try PropertyListEncoder().encode(snapshot)
+    }
+
+    /// Install into a new, disconnected server. This restores no sockets or
+    /// descriptors. The normal resume path checks dev/inode and retakes locks
+    /// before the platform is allowed to run.
+    public func restoreSuspendedState(_ data: Data) throws {
+        let saved = try Self.decodeSnapshot(data)
+        let corrupt = CocoaError(.fileReadCorruptFile)
+        var entries = [String: Drop](), files = [UInt64: OpenFile](), locks = [LockKey: OwnerLocks]()
+        var installed = false
+        defer {
+            if !installed {
+                for drop in entries.values where drop.scoped { drop.url.stopAccessingSecurityScopedResource() }
+            }
+        }
+        try Self.checkStagingDirectory(stagingRoot)
+        for (token, item) in saved.drops {
+            let stage = stagingRoot.appendingPathComponent(token, isDirectory: true)
+            try Self.checkStagingDirectory(stage)
+            var stale = false
+            let granted = try? URL(resolvingBookmarkData: item.bookmark,
+                options: [.withSecurityScope, .withoutUI, .withoutMounting], bookmarkDataIsStale: &stale)
+            // Bookmarks can follow a move. That must not retarget the guest's
+            // path. A lost grant is inventory only, never authority to open.
+            let source = granted.flatMap { url -> URL? in
+                guard url.isFileURL, url.startAccessingSecurityScopedResource() else { return nil }
+                var info = stat()
+                guard Self.realPath(url) == item.source, lstat(item.source, &info) == 0,
+                      info.st_mode & S_IFMT == (item.directory ? S_IFDIR : S_IFREG) else {
+                    url.stopAccessingSecurityScopedResource()
+                    return nil
+                }
+                return url
+            }
+            let url = source ?? URL(fileURLWithPath: item.source, isDirectory: item.directory)
+            let drop = Drop(url: url, name: item.name, isDirectory: item.directory, root: item.source,
+                            created: timespec(tv_sec: item.seconds, tv_nsec: item.nanoseconds),
+                            scoped: source != nil, staging: stage)
+            if source == nil { drop.unavailableBookmark = item.bookmark }
+            drop.hidden = item.hidden
+            drop.lastUsed = item.lastUsed
+            entries[token] = drop
+        }
+        for item in saved.handles {
+            guard let drop = entries[item.token], item.handle > 0, item.handle < saved.nextHandle,
+                  files[item.handle] == nil, [O_RDONLY, O_WRONLY, O_RDWR].contains(item.mode),
+                  [0, LOCK_SH, LOCK_EX].contains(item.flock) else { throw corrupt }
+            var flags = item.mode | (item.append ? O_APPEND : 0)
+            let path: String
+            if drop.isDirectory {
+                guard Self.validPath(item.relative) else { throw corrupt }
+                path = drop.root + "/" + item.relative
+                flags |= O_NOFOLLOW_ANY
+            } else if item.relative.isEmpty {
+                path = drop.url.path
+            } else {
+                guard Self.validName(item.relative) else { throw corrupt }
+                path = drop.staging.appendingPathComponent(item.relative).path
+                flags |= O_NOFOLLOW
+            }
+            let file = OpenFile(-1, path: path, flags: flags, device: item.device, inode: item.inode, drop: drop)
+            let needsGrant = drop.isDirectory || item.relative.isEmpty
+            file.stale = item.stale || (needsGrant && drop.unavailableBookmark != nil)
+            file.flockMode = item.flock
+            file.owners = item.owners
+            files[item.handle] = file
+            drop.openFiles += 1
+            for owner in file.owners where !file.stale {
+                let key = LockKey(device: file.device, inode: file.inode, owner: owner)
+                guard let record = saved.locks[key], locks[key] == nil else { continue }
+                guard [O_RDONLY, O_WRONLY, O_RDWR].contains(record.mode),
+                      record.ranges.allSatisfy({ $0.start <= $0.end && $0.start <= Self.lockToEnd &&
+                          $0.type <= LinuxLock.write }) else { throw corrupt }
+                let owner = OwnerLocks(-1, path: path, flags: record.mode | (drop.isDirectory ? O_NOFOLLOW_ANY : O_NOFOLLOW))
+                owner.ranges = record.ranges
+                locks[key] = owner
+            }
+        }
+        try lock.withLock {
+            guard !stopped, session == nil, drops.isEmpty, handles.isEmpty, nextHandle == firstHandle else {
+                throw POSIXError(.EBUSY)
+            }
+            drops = entries
+            handles = files
+            lockFiles = locks
+            nextHandle = saved.nextHandle
+            restoringMount = saved.mount
+            paused = true
+            installed = true
+        }
+    }
+
+    private static func checkStagingDirectory(_ url: URL) throws {
+        var info = stat()
+        if lstat(url.path, &info) == 0 {
+            guard info.st_mode & S_IFMT == S_IFDIR else { throw CocoaError(.fileReadCorruptFile) }
+        } else if errno != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 }
 

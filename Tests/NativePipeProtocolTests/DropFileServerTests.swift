@@ -615,7 +615,412 @@ final class DropFileServerTests: XCTestCase {
         XCTAssertTrue(macCan(F_WRLCK, 60), "60- unlocked")
     }
 
+    // MARK: Suspend to disk
+
+    func testRestoredSessionRetakesLocksBeforeAttachAndOnlyInheritsHandlesOnce() async throws {
+        let original = DropFileServer()
+        let guest = try await connect(original)
+        let file = try write("db", "data"), other = try write("other", "123")
+        let token = try XCTUnwrap(original.share(file)).deletingLastPathComponent().lastPathComponent
+        let second = try XCTUnwrap(original.share(other)).deletingLastPathComponent().lastPathComponent
+        let db = try await open(guest, token, "db", flags: Linux.rdWr)
+        let flock = try await open(guest, second, "other")
+        try await expect(guest, Opcode.setlk, lockBody(db, owner: .max, 0, 3, LockType.write), 0)
+        try await expect(guest, Opcode.setlk, lockBody(db, owner: .max, 1, 2, LockType.unlock), 0)
+        try await expect(guest, Opcode.setlk, lockBody(flock, owner: 42, 0, UInt64(Int64.max), LockType.read,
+                                                       flags: DropFileServer.LockFlag.flock), 0)
+        XCTAssertThrowsError(try original.suspendedState())
+        await original.pause()
+        let data = try XCTUnwrap(original.suspendedState())
+        original.stop(preservingStaging: true)
+        guest.close()
+
+        let restored = DropFileServer()
+        try restored.restoreSuspendedState(data)
+        let (released, status) = macLock(file, F_WRLCK)
+        XCTAssertEqual(status, 0)
+        Darwin.close(released)
+        await restored.resume()
+        let (conflict, conflictStatus) = macLock(file, F_WRLCK, 0, 1)
+        XCTAssertEqual(conflictStatus, EAGAIN)
+        Darwin.close(conflict)
+        let (gap, gapStatus) = macLock(file, F_WRLCK, 1, 2)
+        XCTAssertEqual(gapStatus, 0)
+        Darwin.close(gap)
+        let probe = Darwin.open(other.path, O_RDONLY)
+        defer { Darwin.close(probe) }
+        XCTAssertEqual(np_drop_flock(probe, LOCK_EX | LOCK_NB), -1)
+        // A failed handshake must neither expose nor consume the saved table.
+        var pair: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0)
+        restored.attach(try SocketConnection(owning: pair[0]))
+        XCTAssertTrue(restored.detachIfUnmounted())
+        Darwin.close(pair[1])
+        XCTAssertEqual(restored.inventory().map(\.openFiles), [1, 1])
+        XCTAssertEqual(np_drop_flock(probe, LOCK_EX | LOCK_NB), -1)
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0)
+        let closed = expectation(description: "wrong mount disconnected")
+        restored.attach(try SocketConnection(owning: pair[0])) { _ in closed.fulfill() }
+        let wrong = FileSession(connection: try SocketConnection(owning: pair[1]), role: .guest)
+        wrong.start()
+        try await wrong.notify(DropFileServer.Notification.mounted, body: Data("/run/nativepipe/drops/1001".utf8))
+        await fulfillment(of: [closed], timeout: 2)
+        wrong.close()
+        XCTAssertFalse(restored.isReady)
+        XCTAssertEqual(restored.inventory().map(\.openFiles), [1, 1])
+        let first = try await connect(restored)
+        defer { first.close() }
+        XCTAssertFalse(restored.detachIfUnmounted())
+        let bytes = try await read(first, db, offset: 0, length: 4)
+        XCTAssertEqual(bytes, Data("data".utf8))
+        let fresh = try await open(first, token, "db")
+        XCTAssertGreaterThan(fresh, flock)
+        let replacement = try await connect(restored)
+        defer { replacement.close() }
+        try await expect(replacement, Opcode.read, readBody(db, 0, 4), Status.ebadf)
+        XCTAssertEqual(np_drop_flock(probe, LOCK_EX | LOCK_NB), 0)
+        XCTAssertTrue(restored.inventory().allSatisfy { $0.openFiles == 0 })
+    }
+
+    func testSuspendedDisconnectedTableRetainsIdleTokensWithoutResurrectingRevokedDrops() async throws {
+        let old = DropFileServer()
+        let guest = try await connect(old)
+        let token = try XCTUnwrap(old.share(try write("keep", "data"))).deletingLastPathComponent().lastPathComponent
+        let revoked = try XCTUnwrap(old.share(try write("revoked", "private"))).deletingLastPathComponent().lastPathComponent
+        let handle = try await open(guest, revoked, "revoked")
+        old.remove(token: revoked)
+        await old.pause()
+        XCTAssertTrue(old.reclaim(idleLimit: 0, stagedLimit: 0).isEmpty)
+        old.detach()
+        guest.close()
+        let data = try XCTUnwrap(old.suspendedState())
+        old.stop(preservingStaging: true)
+        let restored = DropFileServer()
+        try restored.restoreSuspendedState(data)
+        await restored.resume()
+        let next = try await connect(restored)
+        defer { next.close() }
+        XCTAssertEqual(restored.tokens, [token])
+        let fresh = try await open(next, token, "keep")
+        XCTAssertGreaterThan(fresh, handle)
+        try await expect(next, Opcode.read, readBody(handle, 0, 1), Status.ebadf)
+        try await expect(next, Opcode.lookup, path(revoked, "revoked"), Status.enoent)
+    }
+
+    func testRestoredHandlesFailStaleIndividuallyAndDoNotFollowMovedGrant() async throws {
+        let old = DropFileServer()
+        let guest = try await connect(old)
+        let file = try write("db", "db"), doc = try write("doc", "original"), moved = try write("moved", "private")
+        let db = try XCTUnwrap(old.share(file)).deletingLastPathComponent().lastPathComponent
+        let docToken = try XCTUnwrap(old.share(doc)).deletingLastPathComponent().lastPathComponent
+        let movedToken = try XCTUnwrap(old.share(moved)).deletingLastPathComponent().lastPathComponent
+        let locked = try await open(guest, db, "db", flags: Linux.rdWr)
+        let plain = try await open(guest, db, "db")
+        let replaced = try await open(guest, docToken, "doc", flags: Linux.rdWr)
+        let unavailable = try await open(guest, movedToken, "moved")
+        try await expect(guest, Opcode.setlk, lockBody(locked, owner: 1, 0, 1, LockType.write), 0)
+        await old.pause()
+        let data = try XCTUnwrap(old.suspendedState())
+        old.stop(preservingStaging: true)
+        guest.close()
+        try Data("replacement".utf8).write(to: doc, options: .atomic)
+        try FileManager.default.moveItem(at: moved, to: directory.appendingPathComponent("elsewhere"))
+        let (descriptor, status) = macLock(file, F_WRLCK)
+        XCTAssertEqual(status, 0)
+        defer { Darwin.close(descriptor) }
+        let restored = DropFileServer()
+        try restored.restoreSuspendedState(data)
+        await restored.resume()
+        let next = try await connect(restored)
+        defer { next.close() }
+        for handle in [locked, replaced, unavailable] {
+            try await expect(next, Opcode.read, readBody(handle, 0, 1), Status.estale)
+            try await expect(next, Opcode.release, encode64(handle), 0)
+        }
+        try await expect(next, Opcode.lookup, path(movedToken, "moved"), Status.enoent)
+        let bytes = try await read(next, plain, offset: 0, length: 2)
+        XCTAssertEqual(bytes, Data("db".utf8))
+        XCTAssertEqual(contents(doc), "replacement")
+    }
+
+    func testDropSnapshotValidatesPathsAndRestoresFolderAndHiddenName() async throws {
+        let old = DropFileServer()
+        let guest = try await connect(old)
+        let folder = directory.appendingPathComponent("folder")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let file = folder.appendingPathComponent("nested")
+        try Data("abc".utf8).write(to: file)
+        let token = try XCTUnwrap(old.share(folder)).deletingLastPathComponent().lastPathComponent
+        let hidden = try XCTUnwrap(old.share(try write("hide", "private"))).deletingLastPathComponent().lastPathComponent
+        try await expect(guest, Opcode.unlink, path(hidden, "hide"), 0)
+        let nested = try await open(guest, token, "folder/nested", flags: Linux.rdWr)
+        await old.pause()
+        let used = old.inventory().first { $0.token == hidden }?.lastUsed
+        let data = try XCTUnwrap(old.suspendedState())
+        old.stop(preservingStaging: true)
+        guest.close()
+
+        var plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        var handles = try XCTUnwrap(plist["handles"] as? [[String: Any]])
+        handles[0]["relative"] = "../hide"
+        plist["handles"] = handles
+        let unsafe = try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
+        let restored = DropFileServer()
+        XCTAssertThrowsError(try restored.restoreSuspendedState(unsafe))
+        XCTAssertTrue(restored.tokens.isEmpty)
+        try restored.restoreSuspendedState(data)
+        await restored.resume()
+        let next = try await connect(restored)
+        defer { next.close() }
+        XCTAssertEqual(restored.inventory().first { $0.token == hidden }?.lastUsed, used)
+        try await expect(next, Opcode.lookup, path(hidden, "hide"), Status.enoent)
+        _ = try await write(next, nested, offset: 1, Data("x".utf8))
+        XCTAssertEqual(contents(file), "axc")
+        XCTAssertEqual(restored.reclaim(idleLimit: 0, stagedLimit: 0), [hidden])
+    }
+
+    func testRevocationClosesLiveAndPausedHandlesAndDoesNotReleaseOtherDrops() async throws {
+        let server = DropFileServer()
+        let guest = try await connect(server)
+        defer { guest.close() }
+        let a = try write("a", "original"), b = try write("b", "other")
+        let one = try XCTUnwrap(server.share(a)).deletingLastPathComponent().lastPathComponent
+        let two = try XCTUnwrap(server.share(b)).deletingLastPathComponent().lastPathComponent
+        let h1 = try await open(guest, one, "a", flags: Linux.rdWr)
+        let h2 = try await open(guest, two, "b", flags: Linux.rdWr)
+        for handle in [h1, h2] {
+            try await expect(guest, Opcode.setlk, lockBody(handle, owner: 11, 0, 1, LockType.write), 0)
+        }
+        server.remove(token: one)
+        try await expect(guest, Opcode.read, readBody(h1, 0, 1), Status.ebadf)
+        try await expect(guest, Opcode.write, writeBody(h1, 0), Status.ebadf)
+        let (probe, result) = macLock(a, F_WRLCK)
+        XCTAssertEqual(result, 0)
+        Darwin.close(probe)
+        let (other, conflict) = macLock(b, F_WRLCK)
+        XCTAssertEqual(conflict, EAGAIN)
+        Darwin.close(other)
+        let bytes = try await read(guest, h2, offset: 0, length: 5)
+        XCTAssertEqual(bytes, Data("other".utf8))
+        await server.pause()
+        server.remove(token: two)
+        await server.resume()
+        try await expect(guest, Opcode.read, readBody(h2, 0, 1), Status.ebadf)
+        let (after, unlocked) = macLock(b, F_WRLCK)
+        XCTAssertEqual(unlocked, 0)
+        Darwin.close(after)
+        XCTAssertEqual(contents(a), "original")
+        XCTAssertEqual(contents(b), "other")
+    }
+
+    func testOfflineRevocationDoesNotResurrectHandlesOrLocks() async throws {
+        let old = DropFileServer()
+        let guest = try await connect(old)
+        let file = try write("db", "data")
+        let token = try XCTUnwrap(old.share(file)).deletingLastPathComponent().lastPathComponent
+        let handle = try await open(guest, token, "db", flags: Linux.rdWr)
+        try await expect(guest, Opcode.setlk, lockBody(handle, owner: 77, 0, 1, LockType.write), 0)
+        await old.pause()
+        let saved = try XCTUnwrap(old.suspendedState())
+        old.stop(preservingStaging: true)
+        guest.close()
+        let inventory = try DropFileServer.suspendedInventory(saved, stagingDirectory: directory)
+        XCTAssertEqual(inventory.map(\.openFiles), [1])
+        let pruned = try DropFileServer.removingSuspendedDrops([token], from: saved)
+        let server = DropFileServer()
+        try server.restoreSuspendedState(pruned)
+        await server.resume()
+        let (probe, status) = macLock(file, F_WRLCK)
+        XCTAssertEqual(status, 0)
+        Darwin.close(probe)
+        let next = try await connect(server)
+        defer { next.close() }
+        XCTAssertTrue(server.inventory().isEmpty)
+        let other = try XCTUnwrap(server.share(file)).deletingLastPathComponent().lastPathComponent
+        let fresh = try await open(next, other, "db")
+        XCTAssertGreaterThan(fresh, handle)
+        try await expect(next, Opcode.read, readBody(handle, 0, 1), Status.ebadf)
+        try await expect(next, Opcode.lookup, path(token, "db"), Status.enoent)
+    }
+
+    func testLegacyImageCannotAliasFreshHandles() async throws {
+        // Older hosts numbered files from 1. No table is available on restore.
+        let server = DropFileServer()
+        let guest = try await connect(server)
+        defer { guest.close() }
+        let doc = try write("new", "safe")
+        let token = try XCTUnwrap(server.share(doc)).deletingLastPathComponent().lastPathComponent
+        let fresh = try await open(guest, token, "new", flags: Linux.rdWr)
+        XCTAssertNotEqual(fresh, 1)
+        try await expect(guest, Opcode.read, readBody(1, 0, 4), Status.ebadf)
+        let stale = try await guest.request(Opcode.write, body: writeBody(1, 0))
+        try await stale.send(Data("oops".utf8), end: true)
+        guard let response = try await stale.receive(), case .response(let status) = response.kind else {
+            return XCTFail("Missing write response")
+        }
+        XCTAssertEqual(status, Status.ebadf)
+        try await expect(guest, Opcode.release, encode64(1), Status.ebadf)
+        let bytes = try await read(guest, fresh, offset: 0, length: 4)
+        XCTAssertEqual(bytes, Data("safe".utf8))
+        XCTAssertEqual(contents(doc), "safe")
+    }
+
+    func testRenamedDraftKeepsHandleAndLockWhenSourceMoves() async throws {
+        let stage = directory.appendingPathComponent("staging")
+        let old = DropFileServer(stagingDirectory: stage)
+        let guest = try await connect(old)
+        let original = try write("doc", "original")
+        let token = try XCTUnwrap(old.share(original)).deletingLastPathComponent().lastPathComponent
+        let created = try await create(guest, token, "scratch", flags: Linux.rdWr | Linux.create)
+        let writer = try XCTUnwrap(created)
+        _ = try await write(guest, writer, offset: 0, Data("part".utf8))
+        try await expect(guest, Opcode.setlk, lockBody(writer, owner: 77, 0, 3, LockType.write), 0)
+        try await expect(guest, Opcode.rename, renameBody(token, "scratch", "draft"), 0)
+        let draft = stage.appendingPathComponent(token).appendingPathComponent("draft")
+        await old.pause()
+        await old.resume()
+        let bytes = try await read(guest, writer, offset: 0, length: 4)
+        XCTAssertEqual(bytes, Data("part".utf8))
+        let (probe, conflict) = macLock(draft, F_WRLCK)
+        XCTAssertEqual(conflict, EAGAIN)
+        Darwin.close(probe)
+        await old.pause()
+        let data = try XCTUnwrap(old.suspendedState())
+        old.stop(preservingStaging: true)
+        guest.close()
+        let moved = directory.appendingPathComponent("elsewhere")
+        try FileManager.default.moveItem(at: original, to: moved)
+        let server = DropFileServer(stagingDirectory: stage)
+        try server.restoreSuspendedState(data)
+        try Data("unrelated".utf8).write(to: original)
+        await server.resume()
+        let next = try await connect(server)
+        defer { next.close() }
+        try await expect(next, Opcode.lookup, path(token, "doc"), Status.enoent)
+        let listed = try await names(next, token)
+        XCTAssertEqual(listed, ["draft"])
+        _ = try await write(next, writer, offset: 4, Data(" two".utf8))
+        XCTAssertEqual(contents(draft), "part two")
+        try await expect(next, Opcode.rename, renameBody(token, "draft", "doc"), Status.enoent)
+        _ = try await create(next, token, "doc", status: Status.enoent)
+        XCTAssertEqual(contents(original), "unrelated")
+        XCTAssertEqual(contents(moved), "original")
+        try await expect(next, Opcode.flush, encode64(writer) + encode64(77), 0)
+        try await expect(next, Opcode.release, encode64(writer), 0)
+        XCTAssertEqual(server.reclaim(idleLimit: 0, stagedLimit: 0), [])
+        XCTAssertEqual(contents(draft), "part two")
+    }
+
     // MARK: End to end through the C FUSE handler
+
+    private func attach(_ server: DropFileServer, to fs: OpaquePointer) async throws -> OpaquePointer {
+        var descriptors: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors), 0)
+        server.attach(try SocketConnection(owning: descriptors[0]))
+        let guest = try XCTUnwrap(np_file2_session_start(descriptors[1], NP_FILE2_ROLE_GUEST, nil))
+        XCTAssertEqual(np_file2_notify(guest, UInt16(NP_DROP_MOUNTED.rawValue), mount, mount.utf8.count), 0)
+        try await waitUntilReady(server)
+        np_drop_fs_set_session(fs, guest)
+        return guest
+    }
+
+    func testCFuseClosesDuringDisconnectAreReplayedBeforeNewRequests() async throws {
+        let fs = try XCTUnwrap(np_drop_fs_create(1000, 1000))
+        defer { np_drop_fs_destroy(fs) }
+        let driver = FuseDriver(fs)
+        let old = DropFileServer()
+        let guest = try await attach(old, to: fs)
+        let file = try write("doc", "original")
+        let token = try XCTUnwrap(old.share(file)).deletingLastPathComponent().lastPathComponent
+        let second = try write("second", "test")
+        let otherToken = try XCTUnwrap(old.share(second)).deletingLastPathComponent().lastPathComponent
+        let (node, posix, other, flock) = try await Self.onThread {
+            let parent = try driver.lookup(parent: 1, token)
+            let node = try driver.lookup(parent: parent, "doc")
+            let posix = try driver.open(node)
+            let other = try driver.lookup(parent: driver.lookup(parent: 1, otherToken), "second")
+            let flock = try driver.open(other)
+            try driver.lockShared(node, posix, owner: 37, flock: false)
+            try driver.lockShared(other, flock, owner: 38, flock: true)
+            return (node, posix, other, flock)
+        }
+        await old.pause()
+        let data = try XCTUnwrap(old.suspendedState())
+        old.stop(preservingStaging: true)
+        // The old socket can still be installed when the first close arrives.
+        try await Self.onThread { try driver.flush(node, posix, owner: 37) }
+        np_drop_fs_set_session(fs, nil)
+        np_file2_session_close(guest)
+        try await Self.onThread { try driver.release(other, flock) }
+        let restored = DropFileServer()
+        try restored.restoreSuspendedState(data)
+        await restored.resume()
+        let probe = Darwin.open(second.path, O_RDWR)
+        defer { Darwin.close(probe) }
+        XCTAssertEqual(np_drop_flock(probe, LOCK_EX | LOCK_NB), -1)
+        let (blocked, status) = macLock(file, F_WRLCK)
+        XCTAssertEqual(status, EAGAIN)
+        Darwin.close(blocked)
+        let next = try await attach(restored, to: fs)
+        defer { np_drop_fs_set_session(fs, nil); np_file2_session_close(next) }
+        // Any new FUSE request waits for all old closes, even though the
+        // acceptor is already available for another connection.
+        _ = try await Self.onThread { try driver.read(node, posix, offset: 0, size: 1) }
+        XCTAssertEqual(restored.inventory().map(\.openFiles).sorted(), [0, 1])
+        XCTAssertEqual(np_drop_flock(probe, LOCK_EX | LOCK_NB), 0)
+        let (available, result) = macLock(file, F_WRLCK)
+        XCTAssertEqual(result, 0)
+        Darwin.close(available)
+        try await Self.onThread { try driver.release(node, posix) }
+        XCTAssertTrue(restored.inventory().allSatisfy { $0.openFiles == 0 })
+    }
+
+    func testCFuseOpenFilesSurviveVMHostExitAndReplacement() async throws {
+        let staging = directory.appendingPathComponent("staging")
+        let fs = try XCTUnwrap(np_drop_fs_create(1000, 1000))
+        defer { np_drop_fs_destroy(fs) }
+        let driver = FuseDriver(fs)
+        let file = try write("doc", "original")
+        let old = DropFileServer(stagingDirectory: staging)
+        let guest = try await attach(old, to: fs)
+        let token = try XCTUnwrap(old.share(file)).deletingLastPathComponent().lastPathComponent
+        let (node, handle, temp, writer) = try await Self.onThread {
+            let parent = try driver.lookup(parent: 1, token)
+            let node = try driver.lookup(parent: parent, "doc")
+            let handle = try driver.open(node)
+            let (temp, writer) = try driver.create(parent: parent, "scratch")
+            _ = try driver.write(temp, writer, offset: 0, Data("part".utf8))
+            return (node, handle, temp, writer)
+        }
+        await old.pause()
+        let data = try XCTUnwrap(old.suspendedState())
+        old.stop(preservingStaging: true)
+        np_drop_fs_set_session(fs, nil)
+        np_file2_session_close(guest)
+        let restored = DropFileServer(stagingDirectory: staging)
+        try restored.restoreSuspendedState(data)
+        await restored.resume()
+        let next = try await attach(restored, to: fs)
+        defer {
+            np_drop_fs_set_session(fs, nil)
+            np_file2_session_close(next)
+        }
+        XCTAssertEqual(restored.inventory().first?.openFiles, 2)
+        let bytes = try await Self.onThread {
+            let bytes = try driver.read(node, handle, offset: 0, size: 16)
+            _ = try driver.write(temp, writer, offset: 4, Data(" two".utf8))
+            try driver.release(temp, writer)
+            try driver.release(node, handle)
+            let parent = try driver.lookup(parent: 1, token)
+            try driver.rename(parent: parent, "scratch", "doc")
+            return bytes
+        }
+        XCTAssertEqual(bytes, Data("original".utf8))
+        XCTAssertEqual(contents(file), "part two")
+        XCTAssertEqual(restored.inventory().first?.openFiles, 0)
+        restored.stop()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+    }
 
     func testCFuseHandlerReadsThroughSwiftServer() async throws {
         let server = DropFileServer()
@@ -837,6 +1242,17 @@ private final class FuseDriver: @unchecked Sendable {
         withUnsafeBytes(of: parent.littleEndian) { body.append(contentsOf: $0) }
         body.append(Data(old.utf8) + Data([0]) + Data(new.utf8) + Data([0]))
         _ = try call(12, node: parent, body)
+    }
+    func lockShared(_ node: UInt64, _ handle: UInt64, owner: UInt64, flock: Bool) throws {
+        var body = Data()
+        for v in [handle, owner, 0, UInt64(Int64.max)] { withUnsafeBytes(of: v.littleEndian) { body.append(contentsOf: $0) } }
+        for v: UInt32 in [0, 1, flock ? 1 : 0, 0] { withUnsafeBytes(of: v.littleEndian) { body.append(contentsOf: $0) } }
+        _ = try call(32, node: node, body)
+    }
+    func flush(_ node: UInt64, _ handle: UInt64, owner: UInt64) throws {
+        var body = Data()
+        for v in [handle, 0, owner] { withUnsafeBytes(of: v.littleEndian) { body.append(contentsOf: $0) } }
+        _ = try call(25, node: node, body)
     }
     func release(_ node: UInt64, _ handle: UInt64) throws {
         var body = Data()

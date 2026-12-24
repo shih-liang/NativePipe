@@ -156,7 +156,17 @@ struct waiter {
 };
 #define INTERRUPTS 16u
 
+/* Linux does not retry close notifications. The mount outlives the VM host
+ * across disk suspend, so retain undelivered FLUSH and RELEASE in the guest. */
+struct pending_close {
+    struct pending_close *next;
+    uint16_t opcode;
+    unsigned char body[16];
+};
+
 struct np_drop_fs {
+    struct pending_close *first_close, *last_close;
+    int switching;
     struct waiter *waits;
     /* An INTERRUPT may arrive before its request starts waiting. */
     uint64_t interrupts[INTERRUPTS];
@@ -164,8 +174,7 @@ struct np_drop_fs {
     pthread_mutex_t lock;
     pthread_cond_t idle;
     struct np_file2_session *session;
-    unsigned generation;
-    unsigned users[2];
+    unsigned users;
     struct node *nodes;
     uint64_t next_id;
     uid_t owner;
@@ -206,16 +215,14 @@ struct np_drop_fs *np_drop_fs_create(uid_t owner, gid_t group) {
 void np_drop_fs_destroy(struct np_drop_fs *fs) {
     if (!fs) return;
     while (fs->nodes) { struct node *next = fs->nodes->next; free(fs->nodes->path); free(fs->nodes); fs->nodes = next; }
+    while (fs->first_close) {
+        struct pending_close *next = fs->first_close->next;
+        free(fs->first_close);
+        fs->first_close = next;
+    }
     pthread_cond_destroy(&fs->idle);
     pthread_mutex_destroy(&fs->lock);
     free(fs);
-}
-void np_drop_fs_set_session(struct np_drop_fs *fs, struct np_file2_session *session) {
-    pthread_mutex_lock(&fs->lock);
-    unsigned previous = fs->generation++ & 1u;
-    fs->session = session;
-    while (fs->users[previous]) pthread_cond_wait(&fs->idle, &fs->lock);
-    pthread_mutex_unlock(&fs->lock);
 }
 int np_drop_fs_destroyed(struct np_drop_fs *fs) {
     pthread_mutex_lock(&fs->lock);
@@ -238,15 +245,9 @@ struct call {
  * the protocol (errno EIO; the caller answers EIO, or ENOENT for name lookups)
  * or the request was interrupted (errno EINTR). `upload` follows as DATA. A
  * nonzero `unique` lets INTERRUPT cancel the request. */
-static int call_host_full(struct np_drop_fs *fs, uint16_t opcode, const void *body, size_t length,
-                          const void *upload, size_t upload_length, int has_upload, uint64_t unique,
-                          struct call *call) {
-    pthread_mutex_lock(&fs->lock);
-    struct np_file2_session *session = fs->session;
-    unsigned generation = fs->generation & 1u;
-    if (session) fs->users[generation]++;
-    pthread_mutex_unlock(&fs->lock);
-    if (!session) { errno = ENOTCONN; return -1; }
+static int call_session(struct np_drop_fs *fs, struct np_file2_session *session, uint16_t opcode,
+                        const void *body, size_t length, const void *upload, size_t upload_length,
+                        int has_upload, uint64_t unique, struct call *call) {
     int result = -1;
     struct waiter wait = {NULL, unique, NULL, 0};
     struct np_file2_message *message = malloc(sizeof(*message));
@@ -285,10 +286,95 @@ static int call_host_full(struct np_drop_fs *fs, uint16_t opcode, const void *bo
     }
     np_file2_stream_release(stream);
     free(message);
-    pthread_mutex_lock(&fs->lock);
-    if (--fs->users[generation] == 0) pthread_cond_broadcast(&fs->idle);
-    pthread_mutex_unlock(&fs->lock);
     if (result < 0) errno = wait.interrupted ? EINTR : EIO;
+    return result;
+}
+
+/* Called with fs->lock held, before retiring the session user. Nothing that
+ * transfers data, changes a name, or acquires a lock may be replayed. */
+static void remember_close(struct np_drop_fs *fs, uint16_t opcode, const void *body, size_t length) {
+    if (!((opcode == NP_DROP_FLUSH && length == 16) || (opcode == NP_DROP_RELEASE && length == 8))) return;
+    struct pending_close *item = malloc(sizeof(*item));
+    if (!item) return;
+    item->opcode = opcode;
+    item->next = NULL;
+    memcpy(item->body, body, length);
+    if (fs->last_close) fs->last_close->next = item;
+    else fs->first_close = item;
+    fs->last_close = item;
+}
+
+/* The vsock acceptor must stay available to replace a connection that
+ * stalls even during replay, including one frozen by another suspension. */
+static void *replay_closes(void *context) {
+    struct np_drop_fs *fs = context;
+    pthread_mutex_lock(&fs->lock);
+    struct np_file2_session *session = fs->session;
+    while (fs->first_close) {
+        struct pending_close *item = fs->first_close;
+        struct call call = {0};
+        pthread_mutex_unlock(&fs->lock);
+        int result = call_session(fs, session, item->opcode, item->body,
+                                  item->opcode == NP_DROP_RELEASE ? 8 : 16, NULL, 0, 0, 0, &call);
+        pthread_mutex_lock(&fs->lock);
+        if (result < 0) {
+            np_file2_session_disconnect(session);
+            break; /* retry the unsent suffix on the next connection */
+        }
+        /* EBADF means the old host had already retired this handle. */
+        fs->first_close = item->next;
+        if (!fs->first_close) fs->last_close = NULL;
+        free(item);
+    }
+    fs->switching = 0;
+    pthread_cond_broadcast(&fs->idle);
+    pthread_mutex_unlock(&fs->lock);
+    return NULL;
+}
+
+void np_drop_fs_set_session(struct np_drop_fs *fs, struct np_file2_session *session) {
+    pthread_mutex_lock(&fs->lock);
+    while (fs->switching) pthread_cond_wait(&fs->idle, &fs->lock);
+    fs->switching = 1;
+    while (fs->users) pthread_cond_wait(&fs->idle, &fs->lock);
+    fs->session = session;
+    /* MOUNTED was sent before this swap. Hold new calls until the replay
+     * finishes so a new SETLK cannot overtake an older FLUSH. */
+    if (session && fs->first_close) {
+        pthread_t worker;
+        if (pthread_create(&worker, NULL, replay_closes, fs) == 0) {
+            pthread_detach(worker);
+            pthread_mutex_unlock(&fs->lock);
+            return;
+        }
+        np_file2_session_disconnect(session);
+    }
+    fs->switching = 0;
+    pthread_cond_broadcast(&fs->idle);
+    pthread_mutex_unlock(&fs->lock);
+}
+
+static int call_host_full(struct np_drop_fs *fs, uint16_t opcode, const void *body, size_t length,
+                          const void *upload, size_t upload_length, int has_upload, uint64_t unique,
+                          struct call *call) {
+    pthread_mutex_lock(&fs->lock);
+    while (fs->switching) pthread_cond_wait(&fs->idle, &fs->lock);
+    struct np_file2_session *session = fs->session;
+    if (!session) {
+        remember_close(fs, opcode, body, length);
+        pthread_mutex_unlock(&fs->lock);
+        errno = ENOTCONN;
+        return -1;
+    }
+    fs->users++;
+    pthread_mutex_unlock(&fs->lock);
+    int result = call_session(fs, session, opcode, body, length, upload, upload_length, has_upload, unique, call);
+    int error = errno;
+    pthread_mutex_lock(&fs->lock);
+    if (result < 0) remember_close(fs, opcode, body, length);
+    if (--fs->users == 0) pthread_cond_broadcast(&fs->idle);
+    pthread_mutex_unlock(&fs->lock);
+    errno = error;
     return result;
 }
 static int call_host(struct np_drop_fs *fs, uint16_t opcode, const void *body, size_t length, struct call *call) {
@@ -621,7 +707,7 @@ static int do_release(struct np_drop_fs *fs, const struct npf_in_header *in, con
         struct npf_release_in release; memcpy(&release, body, sizeof(release));
         unsigned char request[8]; np_file_put64(request, release.fh);
         struct call call = {0};
-        /* The kernel has already let go; a lost host simply drops the handle. */
+        /* call_host retains a failed close until the next mount handshake. */
         (void)call_host(fs, NP_DROP_RELEASE, request, sizeof(request), &call);
     }
     return REPLY(0);

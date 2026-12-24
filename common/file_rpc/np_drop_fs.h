@@ -101,8 +101,9 @@ struct np_drop_fs;
 typedef int (*np_drop_reply)(void *context, const struct iovec *vector, int count);
 struct np_drop_fs *np_drop_fs_create(uid_t owner, gid_t group);
 void np_drop_fs_destroy(struct np_drop_fs *fs);
-/* Not owned. Returns once no request still uses the previous session, so the
- * caller may close it afterwards. */
+/* Borrowed. Disconnect the old session before swapping and close it after
+ * this returns. Pending closes run before any new request, off the acceptor
+ * thread. Set the session to NULL before destroying the mount. */
 void np_drop_fs_set_session(struct np_drop_fs *fs, struct np_file2_session *session);
 /* Handles one /dev/fuse request; replies through `reply` (nothing for FORGET
  * and INTERRUPT). Returns -1 only for a malformed request. Thread-safe; a

@@ -267,6 +267,25 @@ are taken on the handle's own descriptor and end with it. A waiting SETLK polls
 until granted; FUSE INTERRUPT cancels the stream and the guest answers EINTR.
 Blocking lock requests run on their own threads in the guest service.
 
+**VM suspension.** After `pause()` releases descriptors and locks, a VM host
+can save `suspendedState()` with the paused VM and call
+`stop(preservingStaging: true)`. The next host uses the same staging
+directory, calls `restoreSuspendedState(_:)` on a fresh server and awaits
+`resume()` before the VM runs. Only the first matching MOUNTED announcement
+can claim the saved handles. A lost grant, changed file identity or lost lock
+leaves the affected handle stale. Session sockets and in-flight streams are
+never saved. A failed handshake can be retried until the host abandons
+the connection. A new server allocates handles in a fresh high range so
+that low-numbered handles from an old image cannot alias new files.
+Remote SSH sessions do not use this mechanism.
+
+FUSE does not retry FLUSH and RELEASE. The guest retains undelivered
+notifications across a disconnected session and replays them in order
+after MOUNTED. New requests wait for this queue to drain. The acceptor
+can replace a stalled connection during replay. Writes, renames and lock
+acquisitions are never replayed. This requires an updated Linux compositor
+but no wire format change.
+
 **Remote computers.** The remote compositor runs the same handler. Without
 root it mounts at `$XDG_RUNTIME_DIR/nativepipe-drops` the way libfuse does: the
 system's setuid `fusermount3` (or `fusermount`) opens `/dev/fuse`, mounts and
@@ -284,9 +303,10 @@ when one last opened or closed. `inventory()` lists drops for the Storage page;
 `reclaim(idleLimit:stagedLimit:)` forgets drops nothing has had open for the
 idle limit, then the least recently used idle ones while files created beside
 drops exceed the staging limit; `removeIdle()` is the "Clear Unused" action. A
-drop with an open handle is never reclaimed. A forgotten drop simply stops
-resolving: with zero FUSE timeouts the guest's next lookup gets ENOENT, so no
-revocation message is needed. LinPortal reclaims every minute with a 30-minute
+drop with an open handle is never reclaimed. Staged drafts remain accessible
+after loss of the original grant and are excluded from automatic cleanup.
+Explicit removal closes the affected handles and releases their locks.
+With zero FUSE timeouts the guest's next lookup gets ENOENT. LinPortal reclaims every minute with a 30-minute
 idle limit and a 2 GiB staging limit.
 
 `make test` runs `tests_drop.c` (the FUSE handler against a mock host); the

@@ -56,6 +56,9 @@ static inline unsigned char *np_file2_message_data(struct np_file2_message *mess
 /* Takes ownership of the connected socket, including on failure. */
 struct np_file2_session *np_file2_session_start(int socket, enum np_file2_role role,
                                                 const struct np_file2_handlers *handlers);
+/* Wake borrowed users before waiting for them to drain. The owner must
+ * still close the session once no one can start another request. */
+void np_file2_session_disconnect(struct np_file2_session *session);
 /* Disconnects, fails every stream with ECONNRESET and joins the reader. Streams
  * still referenced by the caller stay valid until released. */
 void np_file2_session_close(struct np_file2_session *session);

@@ -395,9 +395,13 @@ struct np_file2_session *np_file2_session_start(int socket, enum np_file2_role r
     return session;
 }
 
+void np_file2_session_disconnect(struct np_file2_session *session) {
+    if (session) fail(session, ECONNRESET);
+}
+
 void np_file2_session_close(struct np_file2_session *session) {
     if (!session) return;
-    fail(session, ECONNRESET);
+    np_file2_session_disconnect(session);
     pthread_join(session->reader, NULL);
     pthread_join(session->controller, NULL);
     pthread_mutex_lock(&session->lock);

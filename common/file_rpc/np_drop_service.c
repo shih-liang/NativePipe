@@ -116,6 +116,16 @@ static void *serve_fuse(void *argument) {
     return NULL;
 }
 
+/* A frozen vsock can still have a request blocked in receive. Make those
+ * requests finish (and record failed closes) before draining the mount. */
+static void replace_host(struct np_drop_service *service, struct np_file2_session *session) {
+    struct np_file2_session *previous = service->session;
+    np_file2_session_disconnect(previous);
+    np_drop_fs_set_session(service->fs, session);
+    service->session = session;
+    np_file2_session_close(previous);
+}
+
 /* One host session at a time; a reconnecting host replaces the previous one. */
 static void *accept_host(void *argument) {
     struct np_drop_service *service = argument;
@@ -132,10 +142,7 @@ static void *accept_host(void *argument) {
             np_file2_session_close(session);
             continue;
         }
-        struct np_file2_session *previous = service->session;
-        np_drop_fs_set_session(service->fs, session);
-        service->session = session;
-        np_file2_session_close(previous);
+        replace_host(service, session);
     }
     return NULL;
 }
@@ -178,16 +185,12 @@ fail:;
 void np_drop_service_stop(struct np_drop_service *service) {
     if (!service) return;
     if (service->remote) {
-        np_drop_fs_set_session(service->fs, NULL);
-        np_file2_session_close(service->session);
-        service->session = NULL;
+        replace_host(service, NULL);
         return;
     }
     (void)!write(service->wake[1], "x", 1);
     pthread_join(service->acceptor, NULL);
-    np_drop_fs_set_session(service->fs, NULL);
-    np_file2_session_close(service->session);
-    service->session = NULL;
+    replace_host(service, NULL);
     close(service->listener); service->listener = -1;
     /* The mount and its workers remain until the process exits. */
 }

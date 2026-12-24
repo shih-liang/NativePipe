@@ -35,6 +35,9 @@ static uint16_t seen_opcode;
 static unsigned char seen_body[512], seen_upload[256];
 static size_t seen_length, seen_upload_length;
 static int waiting_lock_cancelled;
+static unsigned flush_count, release_count;
+static uint64_t last_flush_owner;
+static uint16_t last_close;
 
 static const char TOKEN[] = "0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0";
 static char directory[256], file_path[512];
@@ -60,6 +63,12 @@ static int host_path(const unsigned char *body, size_t length, const char **name
 struct work { struct np_file2_stream *stream; uint16_t opcode; unsigned char body[512]; size_t length; };
 static void record(const struct work *work, const unsigned char *upload, size_t upload_length) {
     pthread_mutex_lock(&seen_lock);
+    if (work->opcode == NP_DROP_FLUSH) {
+        flush_count++;
+        last_flush_owner = np_file_u64(work->body + 8);
+    }
+    if (work->opcode == NP_DROP_FLUSH || work->opcode == NP_DROP_RELEASE) last_close = work->opcode;
+    if (work->opcode == NP_DROP_RELEASE) release_count++;
     seen_opcode = work->opcode; memcpy(seen_body, work->body, work->length); seen_length = work->length;
     memcpy(seen_upload, upload, upload_length); seen_upload_length = upload_length;
     pthread_mutex_unlock(&seen_lock);
@@ -142,6 +151,7 @@ static void *host_serve(void *argument) {
         break;
     }
     case NP_DROP_RELEASE:
+        record(work, NULL, 0);
         np_file2_respond(stream, np_file_u64(body) == 42 ? 0 : NP_DROP_EBADF, NULL, 0, 1);
         break;
     case NP_DROP_WRITE: {
@@ -553,6 +563,42 @@ int main(void) {
     np_file2_session_close(host);
     assert(call(fs, GETATTR, token_node, (unsigned char[16]){0}, 16, out) == -NP_DROP_EIO);
     assert(lookup(fs, 1, TOKEN, &entry, out) == -NP_DROP_ENOENT);
+    /* An offline close survives even an unsuccessful first reconnection.
+     * Two flushes on the same handle release different owners before RELEASE. */
+    unsigned before_flush = flush_count, before_release = release_count;
+    unsigned char offline[24] = {0};
+    np_file_put64(offline, 42);
+    np_file_put64(offline + 16, 100);
+    assert(call(fs, FLUSH, file_node, offline, sizeof(offline), out) == 0);
+    np_file_put64(offline + 16, 101);
+    assert(call(fs, FLUSH, file_node, offline, sizeof(offline), out) == 0);
+    assert(call(fs, RELEASE, file_node, release, sizeof(release), out) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    guest = np_file2_session_start(sockets[1], NP_FILE2_ROLE_GUEST, NULL);
+    /* This peer receives a request but never responds. The acceptor must
+     * still be free to install its successor. */
+    np_drop_fs_set_session(fs, guest);
+    unsigned char stalled[2 * NP_FILE2_HEADER + 4 + 16];
+    assert(recv(sockets[0], stalled, sizeof(stalled), MSG_WAITALL) == (ssize_t)sizeof(stalled));
+    np_file2_session_disconnect(guest);
+    np_drop_fs_set_session(fs, NULL);
+    np_file2_session_close(guest);
+    close(sockets[0]);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    host = np_file2_session_start(sockets[0], NP_FILE2_ROLE_HOST, &handlers);
+    guest = np_file2_session_start(sockets[1], NP_FILE2_ROLE_GUEST, NULL);
+    assert(host && guest);
+    np_drop_fs_set_session(fs, guest);
+    assert(call(fs, GETATTR, token_node, (unsigned char[16]){0}, 16, out) == 0);
+    assert(flush_count == before_flush + 2 && release_count == before_release + 1);
+    assert(last_flush_owner == 101 && last_close == NP_DROP_RELEASE);
+    np_drop_fs_set_session(fs, NULL);
+    np_drop_fs_set_session(fs, guest);
+    assert(call(fs, GETATTR, token_node, (unsigned char[16]){0}, 16, out) == 0);
+    assert(flush_count == before_flush + 2 && release_count == before_release + 1);
+    np_drop_fs_set_session(fs, NULL);
+    np_file2_session_close(guest);
+    np_file2_session_close(host);
     assert(call(fs, 38 /* DESTROY */, 0, NULL, 0, out) == 0 && np_drop_fs_destroyed(fs));
 
     np_drop_fs_destroy(fs);
